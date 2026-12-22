@@ -1,0 +1,122 @@
+#define NOMINMAX
+#include "../common/payload_install.h"
+#include "../common/watcher_process.h"
+#include <iostream>
+#include <iterator>
+
+namespace fs = std::filesystem;
+static void require(bool pass, const char* message) { if (!pass) throw std::runtime_error(message); }
+
+static std::vector<uint8_t> read(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+static void requireInstalled(const PayloadInstall::Result& result, const fs::path& directory,
+                             const std::vector<PayloadInstall::File>& files) {
+    require(result.directory == directory, "unexpected payload directory");
+    require(result.installed.size() == files.size(), "a payload file is missing");
+    for (size_t i = 0; i < files.size(); ++i)
+        require(result.installed[i] == directory / files[i].name && read(result.installed[i]) == files[i].data,
+                "a payload file has the wrong contents");
+}
+
+static void testPayloads(const fs::path& root) {
+    wchar_t system[MAX_PATH];
+    GetSystemDirectoryW(system, MAX_PATH);
+    const auto dll = read(fs::path(system) / L"version.dll");
+    auto newerDll = dll;
+    newerDll.push_back(0);
+    const std::vector<PayloadInstall::File> current{{L"layer.json", {'{', '}'}}, {L"payload.dll", dll}};
+    const std::vector<PayloadInstall::File> newer{{L"layer.json", {'[', ']'}}, {L"payload.dll", newerDll}};
+    const auto shared = root / L"\u65e5\u672c\u8a9e dlls";
+
+    requireInstalled(PayloadInstall::install(shared, newer), shared, newer);
+    requireInstalled(PayloadInstall::install(shared, current), shared, current);
+    require(std::distance(fs::directory_iterator(shared), fs::directory_iterator{}) == 2, "temporary file leaked");
+
+    HMODULE loaded = LoadLibraryW((shared / L"payload.dll").c_str());
+    require(loaded != nullptr, "could not load the payload DLL");
+    const auto same = PayloadInstall::install(shared, current);
+    requireInstalled(same, shared, current);
+    require(same.errors.empty(), "a loaded matching DLL reported an error");
+    const auto other = PayloadInstall::install(shared, newer);
+    require(other.directory.parent_path() == shared, "a different build replaced a loaded DLL");
+    requireInstalled(other, other.directory, newer);
+    require(read(shared / L"layer.json") == current[0].data, "a locked DLL left a mix of two builds");
+    requireInstalled(PayloadInstall::install(shared, newer), other.directory, newer);
+    FreeLibrary(loaded);
+    requireInstalled(PayloadInstall::install(shared, newer), shared, newer);
+}
+
+// Runs this program as a pre-launch command and reads its output to the end, as ATLauncher does.
+static void testWatcherReleasesPipe(const fs::path& root, const std::wstring& self) {
+    SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    require(CreatePipe(&readPipe, &writePipe, &inheritable, 0), "CreatePipe failed");
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW startup{sizeof(startup)};
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = writePipe;
+    startup.hStdError = writePipe;
+    PROCESS_INFORMATION process{};
+    std::wstring command = L"\"" + self + L"\" --launcher";
+    const auto start = GetTickCount64();
+    require(CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root.c_str(),
+                           &startup, &process), "could not start the launcher stand-in");
+    CloseHandle(writePipe);
+    std::string output;
+    char buffer[256];
+    DWORD count = 0;
+    while (ReadFile(readPipe, buffer, sizeof(buffer), &count, nullptr) && count) output.append(buffer, count);
+    const auto elapsed = GetTickCount64() - start;
+    CloseHandle(readPipe);
+    CloseHandle(process.hProcess);
+    CloseHandle(process.hThread);
+    require(output.find("launcher done") != std::string::npos, "the launcher output is missing");
+    require(elapsed < 4000, "the watcher kept the launcher's output pipe open");
+
+    const auto log = root / L"watcher-stdio.log";
+    std::vector<uint8_t> text;
+    for (int i = 0; i < 100 && text.empty(); ++i) {
+        Sleep(100);
+        text = read(log);
+    }
+    require(std::string(text.begin(), text.end()).find("watcher output") != std::string::npos,
+            "the watcher output did not reach its log");
+}
+
+int wmain(int argc, wchar_t** argv) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring mode = argc > 1 ? argv[1] : L"";
+    if (mode == L"--watcher") {
+        std::cout << "watcher output" << std::endl;
+        Sleep(8000);
+        return 0;
+    }
+    if (mode == L"--launcher") {
+        const auto directory = fs::current_path();
+        if (!WatcherProcess::spawn(L"\"" + std::wstring(self) + L"\" --watcher", directory, directory / L"watcher-stdio.log")) return 1;
+        std::cout << "launcher done" << std::endl;
+        return 0;
+    }
+    const auto root = fs::temp_directory_path() / (L"EasyInject payload tests " + std::to_wstring(GetCurrentProcessId()));
+    int status = 0;
+    try {
+        fs::create_directories(root);
+        testPayloads(root);
+        testWatcherReleasesPipe(root, self);
+        std::cout << "PASS: shared payload directory, loaded DLLs, watcher output handles\n";
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        status = 1;
+    }
+    // The watcher stand-in holds its log and working directory until it exits.
+    std::error_code ignored;
+    for (int i = 0; i < 100 && fs::exists(root, ignored); ++i) {
+        fs::remove_all(root, ignored);
+        if (fs::exists(root, ignored)) Sleep(100);
+    }
+    return status;
+}

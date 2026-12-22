@@ -52,6 +52,10 @@
 #include "../../common/instance_json.h"
 #include "../../common/config_file.h"
 #include "../../common/process_capture.h"
+#include "../../common/payload_install.h"
+#include "../../common/watcher_process.h"
+#include "../../common/process_tree.h"
+#include "../../common/update_install.h"
 
 namespace fs = std::filesystem;
 
@@ -78,7 +82,6 @@ static const wchar_t* LOG_FILE_NAME     = L"injector.log";
 static const int BRANDING_RESOURCE_ID = 101;
 static const int DLL_INDEX_RESOURCE_ID = 102;
 static const int POLL_INTERVAL_MS       = 500;
-static const int TIMEOUT_SECONDS        = 120;
 
 // ============================================================================
 // Branding globals
@@ -98,6 +101,7 @@ struct EmbeddedDllEntry {
 // Logging
 // ============================================================================
 static std::ofstream g_logFile;
+static fs::path      g_logFilePath;
 static std::mutex    g_logMutex;
 
 static std::string currentTimestamp() {
@@ -113,6 +117,7 @@ static void logMsg(const std::string& msg) {
     std::lock_guard<std::mutex> lock(g_logMutex);
     std::string line = "[" + currentTimestamp() + "] " + msg;
     std::cout << line << std::endl;
+    if (!g_logFile.is_open() && !g_logFilePath.empty()) g_logFile.open(g_logFilePath, std::ios::out | std::ios::app);
     if (g_logFile.is_open()) {
         g_logFile << line << std::endl;
         g_logFile.flush();
@@ -125,11 +130,18 @@ static void initLogging(const fs::path& logFilePath, bool append = true) {
     auto mode = std::ios::out;
     if (append) mode |= std::ios::app;
     g_logFile.open(logFilePath, mode);
+    g_logFilePath = logFilePath;
+}
+
+// The next message opens the file again.
+static void releaseLogFile() {
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    if (g_logFile.is_open()) g_logFile.close();
 }
 
 static void closeLogging() {
-    std::lock_guard<std::mutex> lock(g_logMutex);
-    if (g_logFile.is_open()) g_logFile.close();
+    releaseLogFile();
+    g_logFilePath.clear();
 }
 
 static void resetLogFile(const fs::path& p) {
@@ -142,13 +154,19 @@ static void resetLogFile(const fs::path& p) {
 // ============================================================================
 // String utilities
 // ============================================================================
-static std::wstring toWide(const std::string& s) {
+static std::wstring toWide(const std::string& s, UINT codePage = CP_UTF8) {
     if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    int n = MultiByteToWideChar(codePage, 0, s.c_str(), (int)s.size(), nullptr, 0);
     if (n <= 0) return {};
     std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), w.data(), n);
+    MultiByteToWideChar(codePage, 0, s.c_str(), (int)s.size(), w.data(), n);
     return w;
+}
+
+// UTF-8, or the system's ANSI code page for text that is not valid UTF-8.
+static std::wstring toWideFromUserText(const std::string& s) {
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.c_str(), (int)s.size(), nullptr, 0) > 0) return toWide(s);
+    return toWide(s, CP_ACP);
 }
 
 static std::string toUtf8(const std::wstring& w) {
@@ -321,6 +339,7 @@ struct DarkDialogState {
 
     HWND hwndTitle = nullptr;
     std::vector<HWND> buttonHwnds;
+    HWND lastFocus = nullptr;
     RECT bodyRect{};
 
     HFONT titleFont = nullptr;
@@ -665,6 +684,15 @@ static bool ensureDialogClassRegistered() {
                 break;
             }
 
+            // Windows moves the focus to the dialog itself when the user returns to it from another window.
+            case WM_ACTIVATE:
+                if (state && LOWORD(wParam) == WA_INACTIVE) state->lastFocus = GetFocus();
+                break;
+
+            case WM_SETFOCUS:
+                if (state && IsChild(hwnd, state->lastFocus)) SetFocus(state->lastFocus);
+                return 0;
+
             case WM_SIZE:
                 layout(state);
                 return 0;
@@ -749,6 +777,17 @@ static bool ensureDialogClassRegistered() {
                 SelectObject(memDc, oldPen);
                 DeleteObject(bgBrush);
                 DeleteObject(borderPen);
+
+                if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
+                    const int inset = scaleByDpi(3, dpi);
+                    HPEN focusPen = CreatePen(PS_SOLID, 1, COLOR_TEXT);
+                    oldPen = SelectObject(memDc, focusPen);
+                    oldBrush = SelectObject(memDc, GetStockObject(NULL_BRUSH));
+                    RoundRect(memDc, inset, inset, width - inset, height - inset, radius, radius);
+                    SelectObject(memDc, oldBrush);
+                    SelectObject(memDc, oldPen);
+                    DeleteObject(focusPen);
+                }
 
                 wchar_t text[256]{};
                 GetWindowTextW(dis->hwndItem, text, 255);
@@ -977,6 +1016,8 @@ static int showDialog(const DialogOptions& inOptions) {
     }
 
     SetWindowTextW(hwnd, state.options.title.c_str());
+    // Focus is outlined once the user moves it with the keyboard.
+    SendMessageW(hwnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -991,7 +1032,11 @@ static int showDialog(const DialogOptions& inOptions) {
                 continue;
             }
             if (msg.wParam == VK_RETURN) {
-                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(state.defaultButtonId, BN_CLICKED), 0);
+                const HWND focus = GetFocus();
+                const auto& buttons = state.buttonHwnds;
+                const bool onButton = std::find(buttons.begin(), buttons.end(), focus) != buttons.end();
+                const int id = onButton ? GetDlgCtrlID(focus) : state.defaultButtonId;
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), 0);
                 continue;
             }
         }
@@ -1096,6 +1141,20 @@ static std::wstring normalizePathForCompare(const std::wstring& path) {
         p.pop_back();
     }
     return p;
+}
+
+using PathSet = std::set<std::wstring, WatcherProcess::PathLess>;
+
+// The game's working directory can be the same folder with another case or with its links resolved.
+static void addDirWithLinks(PathSet& dirs, const fs::path& dir) {
+    for (const auto& path : {dir.wstring(), WatcherProcess::resolveLinks(dir)}) {
+        const auto normalized = normalizePathForCompare(path);
+        if (!normalized.empty()) dirs.insert(normalized);
+    }
+}
+
+static bool containsDir(const PathSet& dirs, const std::wstring& dir) {
+    return dirs.count(normalizePathForCompare(dir)) || dirs.count(normalizePathForCompare(WatcherProcess::resolveLinks(dir)));
 }
 
 
@@ -1233,11 +1292,6 @@ static std::string readTextFile(const fs::path& p) {
     return ss.str();
 }
 
-static void writeTextFile(const fs::path& p, const std::string& text) {
-    std::ofstream f(p, std::ios::binary);
-    if (f.is_open()) f << text;
-}
-
 static std::vector<std::string> splitLines(const std::string& s) {
     std::vector<std::string> lines;
     std::istringstream iss(s);
@@ -1282,53 +1336,24 @@ struct ProcessInfo {
     std::wstring exeName;
 };
 
+static bool isJavaExecutable(const std::wstring& exe) {
+    return iequalsW(exe, L"java.exe") || iequalsW(exe, L"javaw.exe");
+}
+
 static std::vector<ProcessInfo> findJavaLeafProcesses() {
-    std::vector<ProcessInfo> javaProcs;
-    std::set<DWORD> parents;
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return {};
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (pe.th32ParentProcessID > 0) parents.insert(pe.th32ParentProcessID);
-            std::wstring exe = pe.szExeFile;
-            if (iequalsW(exe, L"java.exe") || iequalsW(exe, L"javaw.exe"))
-                javaProcs.push_back({pe.th32ProcessID, exe});
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-
+    const auto processes = ProcessTree::snapshot();
     std::vector<ProcessInfo> leaves;
-    for (auto& p : javaProcs)
-        if (parents.find(p.processId) == parents.end()) leaves.push_back(p);
+    for (const auto& process : processes)
+        if (isJavaExecutable(process.exeName) && !ProcessTree::hasChild(processes, process.id))
+            leaves.push_back({process.id, process.exeName});
     return leaves;
 }
 
 static bool isJavaLeafProcess(DWORD pid) {
-    std::set<DWORD> parents;
-    bool found = false, isJava = false;
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (pe.th32ParentProcessID > 0) parents.insert(pe.th32ParentProcessID);
-            if (pe.th32ProcessID == pid) {
-                found = true;
-                std::wstring exe = pe.szExeFile;
-                isJava = iequalsW(exe, L"java.exe") || iequalsW(exe, L"javaw.exe");
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return found && isJava && parents.find(pid) == parents.end();
+    const auto processes = ProcessTree::snapshot();
+    for (const auto& process : processes)
+        if (process.id == pid) return isJavaExecutable(process.exeName) && !ProcessTree::hasChild(processes, pid);
+    return false;
 }
 
 static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std::wstring>& names) {
@@ -1754,9 +1779,20 @@ static ULONG_PTR findRemoteLoadLibraryW(HANDLE hProcess) {
     return 0;
 }
 
+// Sets finished to false while the target can still read the DLL path.
+static InjectionResult waitForLoad(HANDLE hProcess, HANDLE hThread, const std::wstring& dllName, DWORD timeoutMs, bool& finished) {
+    finished = WaitForSingleObject(hThread, timeoutMs) == WAIT_OBJECT_0;
+    if (!finished) return {false, "LoadLibraryW did not finish in time; the DLL may still load", 0};
+    // The exit code is only the low half of the module address, so a loaded DLL can also give 0.
+    DWORD exitCode = 0;
+    if ((GetExitCodeThread(hThread, &exitCode) && exitCode != 0) || findRemoteModule(hProcess, dllName) != 0)
+        return {true, "", 0};
+    return {false, "LoadLibraryW failed in the target process (DLL blocked, missing dependency or wrong architecture)", 0};
+}
+
 static InjectionResult injectDll(DWORD processId, const fs::path& dllPath) {
     if (!fs::exists(dllPath))
-        return {false, "DLL file does not exist: " + dllPath.string(), 0};
+        return {false, "DLL file does not exist: " + dllPath.u8string(), 0};
 
     HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, processId);
     if (!hProcess)
@@ -1775,6 +1811,7 @@ static InjectionResult injectDll(DWORD processId, const fs::path& dllPath) {
     }
 
     InjectionResult result{false, "", 0};
+    bool finished = true;
 
     do {
         // Write DLL path
@@ -1819,14 +1856,24 @@ static InjectionResult injectDll(DWORD processId, const fs::path& dllPath) {
             break;
         }
 
-        WaitForSingleObject(hThread, 10000);
+        result = waitForLoad(hProcess, hThread, dllPath.filename().wstring(), 10000, finished);
         CloseHandle(hThread);
-        result = {true, "", 0};
     } while (false);
 
-    VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
+    if (finished) VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
     CloseHandle(hProcess);
     return result;
+}
+
+// Oracle's javapath java.exe starts the real JVM as a child process. Right after its start it still looks like the game.
+static bool isPendingJavaShim(DWORD processId) {
+    const auto path = toLowerW(ProcessUtils::getProcessExecutablePath(processId));
+    if (path.find(L"\\javapath\\") == std::wstring::npos && path.find(L"\\javapath_target_") == std::wstring::npos) return false;
+    if (!ProcessTree::startedWithin(processId, 3000)) return false;
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, processId);
+    const bool hasJvm = hProcess && findRemoteModule(hProcess, L"jvm.dll") != 0;
+    if (hProcess) CloseHandle(hProcess);
+    return !hasJvm;
 }
 
 } // namespace DllInjector
@@ -1842,7 +1889,17 @@ struct Response {
     bool success = false;
 };
 
-static Response get(const std::wstring& url) {
+static size_t contentLength(HINTERNET hRequest) {
+    wchar_t text[32]{};
+    DWORD size = sizeof(text);
+    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, text, &size, WINHTTP_NO_HEADER_INDEX)) {
+        try { return std::stoull(text); } catch (...) {}
+    }
+    return 0;
+}
+
+// The game launch waits for this request, so it gives up early on a network that does not answer.
+static Response get(const std::wstring& url, int timeoutMs = 5000) {
     Response resp;
     URL_COMPONENTS uc{};
     uc.dwStructSize = sizeof(uc);
@@ -1854,6 +1911,7 @@ static Response get(const std::wstring& url) {
     HINTERNET hSession = WinHttpOpen(L"EasyInject-Updater/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return resp;
+    WinHttpSetTimeouts(hSession, timeoutMs, timeoutMs, timeoutMs, timeoutMs * 2);
 
     HINTERNET hConnect = WinHttpConnect(hSession, hostName, uc.nPort, 0);
     if (!hConnect) { WinHttpCloseHandle(hSession); return resp; }
@@ -1878,19 +1936,23 @@ static Response get(const std::wstring& url) {
     resp.statusCode = (int)statusCode;
 
     std::string body;
-    DWORD available, read;
-    while (WinHttpQueryDataAvailable(hRequest, &available) && available > 0) {
+    const size_t totalBytes = contentLength(hRequest);
+    bool complete = false;
+    DWORD available = 0, read = 0;
+    while (WinHttpQueryDataAvailable(hRequest, &available)) {
+        if (available == 0) { complete = true; break; }
         std::vector<char> buf(available);
-        if (WinHttpReadData(hRequest, buf.data(), available, &read))
-            body.append(buf.data(), read);
+        if (!WinHttpReadData(hRequest, buf.data(), available, &read) || read == 0) break;
+        body.append(buf.data(), read);
     }
+    if (totalBytes != 0 && body.size() != totalBytes) complete = false;
 
     WinHttpCloseHandle(hRequest);
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
 
     resp.body = body;
-    resp.success = (statusCode >= 200 && statusCode < 300);
+    resp.success = complete && statusCode >= 200 && statusCode < 300;
     return resp;
 }
 
@@ -1935,13 +1997,7 @@ static bool downloadToFile(const std::wstring& url, const fs::path& outFile,
         return false;
     }
 
-    // Get content length
-    wchar_t clBuf[32]{};
-    DWORD clSize = sizeof(clBuf);
-    size_t totalBytes = 0;
-    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, clBuf, &clSize, WINHTTP_NO_HEADER_INDEX)) {
-        try { totalBytes = std::stoull(clBuf); } catch (...) {}
-    }
+    const size_t totalBytes = contentLength(hRequest);
 
     fs::create_directories(outFile.parent_path());
     std::ofstream fout(outFile, std::ios::binary);
@@ -1951,21 +2007,29 @@ static bool downloadToFile(const std::wstring& url, const fs::path& outFile,
     }
 
     size_t totalRead = 0;
-    DWORD available, read;
-    while (WinHttpQueryDataAvailable(hRequest, &available) && available > 0) {
+    bool complete = false;
+    DWORD available = 0, read = 0;
+    while (WinHttpQueryDataAvailable(hRequest, &available)) {
+        if (available == 0) { complete = true; break; }
         std::vector<char> buf(available);
-        if (WinHttpReadData(hRequest, buf.data(), available, &read)) {
-            fout.write(buf.data(), read);
-            totalRead += read;
-            if (progress) progress(totalRead, totalBytes);
-        }
+        if (!WinHttpReadData(hRequest, buf.data(), available, &read) || read == 0) break;
+        fout.write(buf.data(), read);
+        totalRead += read;
+        if (progress) progress(totalRead, totalBytes);
     }
 
     fout.close();
+    // A dropped connection also ends the loop normally, so the size has to be checked.
+    if (totalBytes != 0 && totalRead != totalBytes) complete = false;
+    if (!fout.good()) complete = false;
     WinHttpCloseHandle(hRequest);
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
-    return true;
+    if (!complete) {
+        std::error_code ignored;
+        fs::remove(outFile, ignored);
+    }
+    return complete;
 }
 
 } // namespace Http
@@ -2138,59 +2202,11 @@ static Asset chooseAsset(const std::vector<std::string>& assetJsons, const std::
     return {};
 }
 
-static void scheduleReplaceAndWatcherSpawn(const fs::path& downloadedExe, const fs::path& targetExe,
-                                            const fs::path& workingDir) {
-    fs::path scriptPath = downloadedExe.parent_path() / ("apply-update-" + std::to_string(GetTickCount64()) + ".cmd");
-
-    std::ostringstream ss;
-    ss << "@echo off\r\n";
-    ss << "setlocal enableextensions enabledelayedexpansion\r\n";
-    ss << "set \"DL=" << downloadedExe.string() << "\"\r\n";
-    ss << "set \"TGT=" << targetExe.string() << "\"\r\n";
-    ss << "set \"WD=" << workingDir.string() << "\"\r\n";
-    ss << "\r\n";
-    ss << "set /a tries=0\r\n";
-    ss << ":retry\r\n";
-    ss << "set /a tries+=1\r\n";
-    ss << "copy /Y \"%DL%\" \"%TGT%\" >nul 2>nul\r\n";
-    ss << "if %errorlevel%==0 goto ok\r\n";
-    ss << "if %tries% GEQ 30 goto fail\r\n";
-    ss << "timeout /t 1 /nobreak >nul\r\n";
-    ss << "goto retry\r\n";
-    ss << "\r\n";
-    ss << ":ok\r\n";
-    ss << "del /f /q \"%DL%\" >nul 2>nul\r\n";
-    ss << "pushd \"%WD%\"\r\n";
-    ss << "start \"\" /B \"%TGT%\" --watcher\r\n";
-    ss << "popd\r\n";
-    ss << "goto cleanup\r\n";
-    ss << "\r\n";
-    ss << ":fail\r\n";
-    ss << "pushd \"%WD%\"\r\n";
-    ss << "start \"\" /B \"%TGT%\" --watcher\r\n";
-    ss << "popd\r\n";
-    ss << "\r\n";
-    ss << ":cleanup\r\n";
-    ss << "endlocal\r\n";
-    ss << "del /f /q \"%~f0\" >nul 2>nul\r\n";
-
-    writeTextFile(scriptPath, ss.str());
-
-    std::wstring run = L"cmd /C start \"\" /B \"" + scriptPath.wstring() + L"\"";
-    STARTUPINFOW si{}; si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, run.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                       workingDir.wstring().c_str(), &si, &pi)) {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-}
-
 /**
- * Check for updates and optionally download + schedule replacement.
- * Returns true if an update was accepted and scheduled (caller should exit with code 1).
+ * Check for updates and optionally download and install one.
+ * Returns true if an update was installed (caller should exit with code 1).
  */
-static bool maybeUpdateAndRescheduleWatcher(const fs::path& workingDir) {
+static bool maybeUpdate() {
     std::string apiUrl = g_updateApiUrl;
     if (apiUrl.empty()) {
         // Try to derive from releases URL
@@ -2297,7 +2313,8 @@ static bool maybeUpdateAndRescheduleWatcher(const fs::path& workingDir) {
             // Progress logging
         });
 
-    if (!ok || !fs::exists(downloadedExe) || fs::file_size(downloadedExe) == 0) {
+    if (!ok || !fs::exists(downloadedExe) || fs::file_size(downloadedExe) == 0
+            || (asset.size > 0 && fs::file_size(downloadedExe) != static_cast<uintmax_t>(asset.size))) {
         logMsg("[Updater] Download failed");
         Ui::showDialog(
             toWide(g_projectName + " Updater"),
@@ -2312,12 +2329,33 @@ static bool maybeUpdateAndRescheduleWatcher(const fs::path& workingDir) {
         return false;
     }
 
-    logMsg("[Updater] Download complete: " + downloadedExe.string());
+    logMsg("[Updater] Download complete: " + downloadedExe.u8string());
 
-    // Schedule replace
     fs::path targetExe = getExeDir() / getStableExeFileName();
-    scheduleReplaceAndWatcherSpawn(downloadedExe, targetExe, workingDir);
-    logMsg("[Updater] Scheduled replace of: " + targetExe.string());
+    std::string installError;
+    try {
+        UpdateInstall::replaceExe(downloadedExe, targetExe);
+    } catch (const std::exception& e) {
+        installError = e.what();
+    }
+    std::error_code ignored;
+    fs::remove(downloadedExe, ignored);
+    if (!installError.empty()) {
+        logMsg("[Updater] Could not replace " + targetExe.u8string() + ": " + installError);
+        Ui::showDialog(
+            toWide(g_projectName + " Updater"),
+            toWide("The update could not be installed.\n\n" + installError + "\n\n"
+                   "The game will start with the current version."),
+            Ui::DialogTone::Error,
+            {{IDOK, L"OK", true}},
+            IDOK,
+            true,
+            L"Update Failed",
+            640
+        );
+        return false;
+    }
+    logMsg("[Updater] Replaced: " + targetExe.u8string());
     return true;
 }
 
@@ -2343,10 +2381,7 @@ static bool isInjectableDllResourceName(const std::string& fileName) {
  * selected Toolscreen.dll, but only DLL paths are returned for injection.
  */
 static std::vector<fs::path> copyDllsToPersistentDir(const std::string& payloadArch) {
-    std::vector<fs::path> injectableDlls;
-    fs::path destDir = getPreferredPersistentDllDir();
-    fs::create_directories(destDir);
-
+    std::vector<PayloadInstall::File> files;
     auto bundled = getEmbeddedDllEntries();
     const bool hasMatchingArchitectureSpecificToolscreen = std::any_of(
         bundled.begin(), bundled.end(), [&payloadArch](const EmbeddedDllEntry& entry) {
@@ -2373,20 +2408,16 @@ static std::vector<fs::path> copyDllsToPersistentDir(const std::string& payloadA
             (lowerName == "toolscreen_x64.dll" || lowerName == "toolscreen_arm64.dll")
                 ? "Toolscreen.dll"
                 : entry.fileName;
-        fs::path dest = destDir / toWide(installedName);
-        try {
-            std::ofstream out(dest, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) throw std::runtime_error("Unable to open destination file");
-            if (!data.empty()) {
-                out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-            }
-            if (!out.good()) throw std::runtime_error("Failed while writing destination file");
-            if (isInjectableDllResourceName(entry.fileName)) {
-                injectableDlls.push_back(dest);
-            }
-        } catch (const std::exception& e) {
-            logMsg("[Payload] Failed to extract " + entry.fileName + ": " + e.what());
-        }
+        files.push_back({toWide(installedName), std::move(data)});
+    }
+
+    const auto installed = PayloadInstall::install(getPreferredPersistentDllDir(), files);
+    for (const auto& error : installed.errors) logMsg("[Payload] " + error);
+    logMsg("[Payload] Using payload files in: " + toUtf8(installed.directory.wstring()));
+
+    std::vector<fs::path> injectableDlls;
+    for (const auto& path : installed.installed) {
+        if (isInjectableDllResourceName(toUtf8(path.filename().wstring()))) injectableDlls.push_back(path);
     }
     return injectableDlls;
 }
@@ -2468,18 +2499,23 @@ static InstallResult installPreLaunchCommandJson(const fs::path& jsonFile, const
 /**
  * Kill launcher processes (Prism/MultiMC) before modifying config.
  */
-static std::vector<std::wstring> savedLauncherPaths;
+static std::vector<std::wstring> launcherImageNames = {L"prismlauncher.exe", L"multimc.exe"};
+static std::vector<std::wstring> savedLauncherCommands;
 
-static void saveLauncherPaths() {
-    auto launchers = ProcessUtils::findProcessesByImageNames({L"prismlauncher.exe", L"multimc.exe"});
-    for (auto& l : launchers) {
-        auto path = ProcessUtils::getProcessExecutablePath(l.processId);
-        if (!path.empty()) savedLauncherPaths.push_back(path);
+static void saveLaunchers() {
+    for (const auto& launcher : ProcessUtils::findProcessesByImageNames(launcherImageNames)) {
+        const auto path = ProcessUtils::getProcessExecutablePath(launcher.processId);
+        if (path.empty()) continue;
+        const auto command = toWide(LauncherSupport::restartCommand(toUtf8(path),
+            toUtf8(ProcessUtils::getProcessCommandLine(launcher.processId)),
+            toUtf8(ProcessUtils::getProcessWorkingDirectory(launcher.processId))));
+        if (std::find(savedLauncherCommands.begin(), savedLauncherCommands.end(), command) == savedLauncherCommands.end())
+            savedLauncherCommands.push_back(command);
     }
 }
 
 static bool killLaunchers() {
-    auto launchers = ProcessUtils::findProcessesByImageNames({L"prismlauncher.exe", L"multimc.exe"});
+    auto launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
     for (const auto& launcher : launchers) {
         HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launcher.processId);
         if (!process) {
@@ -2491,25 +2527,31 @@ static bool killLaunchers() {
         CloseHandle(process);
         if (!exited) return false;
     }
-    return ProcessUtils::findProcessesByImageNames({L"prismlauncher.exe", L"multimc.exe"}).empty();
+    return ProcessUtils::findProcessesByImageNames(launcherImageNames).empty();
+}
+
+// Installs or removes the command. A running launcher would write its own copy of the settings back.
+static InstallResult updateCfgWithLaunchersClosed(const fs::path& cfgFile, const std::string& command) {
+    saveLaunchers();
+    if (!killLaunchers()) return {false, "Could not close Prism/MultiMC. Close the launcher and retry."};
+    return installPreLaunchCommandCfg(cfgFile, command);
 }
 
 static void restartLaunchers() {
-    for (auto& path : savedLauncherPaths) {
+    for (auto& cmd : savedLauncherCommands) {
         STARTUPINFOW si{}; si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
-        std::wstring cmd = L"\"" + path + L"\"";
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
         }
     }
-    savedLauncherPaths.clear();
+    savedLauncherCommands.clear();
 }
 
-static void ensurePrelaunchTxtExists(const fs::path& instanceDir) {
+static void ensurePrelaunchTxtExists() {
     try {
-        fs::path f = instanceDir / L"prelaunch.txt";
+        fs::path f = LauncherSupport::prelaunchFile(getExeDir());
         if (!fs::exists(f)) {
             std::ofstream out(f);
         }
@@ -2522,17 +2564,15 @@ static void ensurePrelaunchTxtExists(const fs::path& instanceDir) {
 // prelaunch.txt execution
 // ============================================================================
 static fs::path resolveInstanceRootDir() {
-    fs::path exeDir = getExeDir();
-    std::wstring dirName = toLowerW(exeDir.filename().wstring());
-    if (dirName == L"minecraft" || dirName == L".minecraft") {
-        return exeDir.parent_path();
-    }
-    return exeDir;
+    return LauncherSupport::instanceRoot(getExeDir());
+}
+
+static std::wstring getWatcherInstance() {
+    return toWide(g_projectName) + L"|" + toLowerW(normalizePathForCompare(resolveInstanceRootDir().wstring()));
 }
 
 static bool runInstancePrelaunchTxt() {
-    fs::path instanceRoot = resolveInstanceRootDir();
-    fs::path prelaunchTxt = instanceRoot / L"prelaunch.txt";
+    const fs::path prelaunchTxt = LauncherSupport::prelaunchFile(getExeDir());
     if (!fs::exists(prelaunchTxt)) return true;
 
     std::cout << "[" << g_projectName << "] Executing prelaunch.txt chain..." << std::endl;
@@ -2541,17 +2581,18 @@ static bool runInstancePrelaunchTxt() {
     int lineNo = 0;
     while (std::getline(f, line)) {
         lineNo++;
+        if (lineNo == 1 && startsWith(line, "\xEF\xBB\xBF")) line.erase(0, 3);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto trimmed = trim(line);
         if (trimmed.empty()) continue;
         if (trimmed[0] == '#' || trimmed[0] == ';' || startsWith(trimmed, "//")) continue;
 
         std::cout << "[" << g_projectName << "] prelaunch.txt#" << lineNo << ": " << trimmed << std::endl;
-        std::wstring cmd = L"cmd.exe /D /S /C \"" + toWide(trimmed) + L"\"";
+        std::wstring cmd = L"cmd.exe /D /S /C \"" + toWideFromUserText(trimmed) + L"\"";
         STARTUPINFOW si{}; si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                           instanceRoot.wstring().c_str(), &si, &pi))
+                           prelaunchTxt.parent_path().c_str(), &si, &pi))
             return false;
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD exit = 0;
@@ -2612,14 +2653,14 @@ static int runInfoMode() {
 /**
  * Watcher mode: wait for Java process and inject DLLs.
  */
-static int runWatcherMode() {
+static int runWatcherMode(const WatcherProcess::Launcher& launcher) {
     // Determine working directory and log paths
     fs::path workingDir = fs::current_path();
-    fs::path logDir = workingDir.parent_path().empty() ? workingDir : workingDir.parent_path();
+    fs::path logDir = LauncherSupport::instanceRoot(workingDir);
     initLogging(logDir / LOG_FILE_NAME, true);
 
     logMsg("=== " + g_projectName + " v" + g_version + " Watcher Log ===");
-    logMsg("Working directory: " + workingDir.string());
+    logMsg("Working directory: " + workingDir.u8string());
 
     // Get INST_ID from environment
     wchar_t instIdBuf[1024]{};
@@ -2627,22 +2668,11 @@ static int runWatcherMode() {
     std::wstring thisInstId = (instIdLen > 0) ? std::wstring(instIdBuf, instIdLen) : L"";
 
     // Determine valid target directories
-    std::set<std::wstring> targetDirs;
-    fs::path exeDir = getExeDir();
-    fs::path instanceRoot = exeDir;
-    {
-        std::wstring dirName = toLowerW(exeDir.filename().wstring());
-        if (dirName == L"minecraft" || dirName == L".minecraft")
-            instanceRoot = exeDir.parent_path();
-    }
-
-    auto addDir = [&](const fs::path& p) {
-        auto norm = normalizePathForCompare(p.wstring());
-        if (!norm.empty()) targetDirs.insert(norm);
-    };
-    addDir(instanceRoot);
-    if (fs::exists(instanceRoot / L"minecraft")) addDir(instanceRoot / L"minecraft");
-    if (fs::exists(instanceRoot / L".minecraft")) addDir(instanceRoot / L".minecraft");
+    PathSet targetDirs;
+    fs::path instanceRoot = resolveInstanceRootDir();
+    addDirWithLinks(targetDirs, instanceRoot);
+    if (fs::exists(instanceRoot / L"minecraft")) addDirWithLinks(targetDirs, instanceRoot / L"minecraft");
+    if (fs::exists(instanceRoot / L".minecraft")) addDirWithLinks(targetDirs, instanceRoot / L".minecraft");
 
     logMsg("[" + g_projectName + "] Target instance directories:");
     for (auto& d : targetDirs) logMsg("[" + g_projectName + "]   - " + toUtf8(d));
@@ -2653,25 +2683,57 @@ static int runWatcherMode() {
 
     // Poll for Java process
     auto startTime = std::chrono::steady_clock::now();
-    long long timeoutMs = TIMEOUT_SECONDS * 1000LL;
+    const WatcherProcess::Turn turn(getWatcherInstance());
     DWORD javaProcessId = 0;
     std::wstring targetCmdLine;
     std::set<DWORD> checkedPids;
+    std::set<DWORD> previousPids;
     int pollCount = 0;
+
+    // This wait can last long after a failed launch.
+    WatcherProcess::releaseInstanceFolder();
+    const auto isFolderGone = [folder = getExeDir()] {
+        std::error_code error;
+        return !fs::exists(folder, error) && !error;
+    };
+
+    const auto shouldStop = [&] {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
+        if (turn.isOver())
+            logMsg("[" + g_projectName + "] Stopped by a newer launch or the installer");
+        else if (isFolderGone())
+            logMsg("[" + g_projectName + "] Stopped because the instance folder was moved or deleted");
+        else if (!WatcherProcess::shouldKeepWaiting(elapsed, launcher))
+            logMsg("[" + g_projectName + "] Timeout waiting for Java process");
+        else
+            return false;
+        closeLogging();
+        return true;
+    };
 
     while (true) {
         while (javaProcessId == 0) {
+            if (shouldStop()) return 1;
             auto currentProcs = ProcessUtils::findJavaLeafProcesses();
-            logMsg("[" + g_projectName + "] Poll #" + std::to_string(++pollCount) + ": " + std::to_string(currentProcs.size()) + " Java leaf process(es)");
+            std::set<DWORD> currentPids;
+            for (auto& proc : currentProcs) currentPids.insert(proc.processId);
+            // The wait can last long enough for the game to be given the ID of a process checked earlier.
+            for (auto it = checkedPids.begin(); it != checkedPids.end();)
+                it = currentPids.count(*it) ? std::next(it) : checkedPids.erase(it);
+            // Polls that find nothing new are not logged, or a long download would fill the log.
+            if (++pollCount == 1 || currentPids != previousPids)
+                logMsg("[" + g_projectName + "] Poll #" + std::to_string(pollCount) + ": " + std::to_string(currentProcs.size()) + " Java leaf process(es)");
+            previousPids = std::move(currentPids);
 
             for (auto& proc : currentProcs) {
-                if (proc.processId == ourPid || proc.processId == ourParentPid) continue;
+                if (proc.processId == ourPid) continue;
+                // Our parent has usually exited by now, so the game may have been given its process ID.
+                if (proc.processId == ourParentPid && ProcessTree::isChildOf(ourPid, ourParentPid)) continue;
                 if (checkedPids.count(proc.processId)) continue;
 
                 std::wstring procCwd = ProcessUtils::getProcessWorkingDirectory(proc.processId);
-                std::wstring normCwd = normalizePathForCompare(procCwd);
 
-                if (!normCwd.empty() && targetDirs.count(normCwd)) {
+                if (!procCwd.empty() && containsDir(targetDirs, procCwd)) {
                     // Check INST_ID
                     std::wstring procInstId = ProcessUtils::getProcessEnvVar(proc.processId, L"INST_ID");
                     if (!thisInstId.empty() && !procInstId.empty() && thisInstId != procInstId) {
@@ -2684,23 +2746,19 @@ static int runWatcherMode() {
                         checkedPids.insert(proc.processId);
                         continue;
                     }
+                    if (DllInjector::isPendingJavaShim(proc.processId)) continue;
                     logMsg("[" + g_projectName + "] Found matching process: PID " + std::to_string(proc.processId));
                     javaProcessId = proc.processId;
                     targetCmdLine = procCmd;
                     break;
-                } else if (!normCwd.empty()) {
+                } else if (!procCwd.empty()) {
                     checkedPids.insert(proc.processId);
                 }
             }
 
             if (javaProcessId != 0) break;
 
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
-            if (elapsed > timeoutMs) {
-                logMsg("[" + g_projectName + "] Timeout waiting for Java process");
-                closeLogging();
-                return 1;
-            }
+            releaseLogFile();
             Sleep(POLL_INTERVAL_MS);
         }
 
@@ -2715,13 +2773,6 @@ static int runWatcherMode() {
         javaProcessId = 0;
         targetCmdLine.clear();
         checkedPids.clear();
-
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - startTime).count();
-        if (elapsed > timeoutMs) {
-            logMsg("[" + g_projectName + "] Timeout waiting for Java process");
-            closeLogging();
-            return 1;
-        }
         Sleep(POLL_INTERVAL_MS);
     }
 
@@ -2733,7 +2784,7 @@ static int runWatcherMode() {
 
     // Copy DLLs to persistent directory
     fs::path persistentDllDir = getPreferredPersistentDllDir();
-    logMsg("[" + g_projectName + "] Copying DLLs to: " + persistentDllDir.string());
+    logMsg("[" + g_projectName + "] Copying DLLs to: " + persistentDllDir.u8string());
     auto dlls = copyDllsToPersistentDir(payloadArch);
     if (dlls.empty()) {
         logMsg("[" + g_projectName + "] No DLLs found - exiting");
@@ -2742,7 +2793,7 @@ static int runWatcherMode() {
     }
 
     logMsg("[" + g_projectName + "] Found " + std::to_string(dlls.size()) + " DLL(s):");
-    for (auto& dll : dlls) logMsg("[" + g_projectName + "]   - " + dll.filename().string());
+    for (auto& dll : dlls) logMsg("[" + g_projectName + "]   - " + dll.filename().u8string());
 
     // Separate logger DLL
     fs::path loggerDll;
@@ -2759,7 +2810,7 @@ static int runWatcherMode() {
     int totalCount = (int)dlls.size();
 
     if (!loggerDll.empty()) {
-        logMsg("[" + g_projectName + "] Injecting logger DLL: " + loggerDll.filename().string());
+        logMsg("[" + g_projectName + "] Injecting logger DLL: " + loggerDll.filename().u8string());
         auto result = DllInjector::injectDll(javaProcessId, loggerDll);
         if (result.success) {
             logMsg("[" + g_projectName + "] Logger DLL injected successfully");
@@ -2771,13 +2822,13 @@ static int runWatcherMode() {
     }
 
     for (auto& dll : otherDlls) {
-        logMsg("[" + g_projectName + "] Injecting: " + dll.filename().string());
+        logMsg("[" + g_projectName + "] Injecting: " + dll.filename().u8string());
         auto result = DllInjector::injectDll(javaProcessId, dll);
         if (result.success) {
-            logMsg("[" + g_projectName + "] Injected: " + dll.filename().string());
+            logMsg("[" + g_projectName + "] Injected: " + dll.filename().u8string());
             successCount++;
         } else {
-            logMsg("[" + g_projectName + "] Failed: " + dll.filename().string() + " - " + result.error);
+            logMsg("[" + g_projectName + "] Failed: " + dll.filename().u8string() + " - " + result.error);
         }
         Sleep(100);
     }
@@ -2792,7 +2843,7 @@ static int runWatcherMode() {
  */
 static int runLauncherMode() {
     fs::path workingDir = fs::current_path();
-    fs::path logDir = workingDir.parent_path().empty() ? workingDir : workingDir.parent_path();
+    fs::path logDir = LauncherSupport::instanceRoot(workingDir);
 
     // Reset log files
     resetLogFile(logDir / LOG_FILE_NAME);
@@ -2800,13 +2851,15 @@ static int runLauncherMode() {
 
     std::cout << "[" << g_projectName << "] Starting launcher mode" << std::endl;
 
+    const WatcherProcess::Turn turn(getWatcherInstance());
+    UpdateInstall::removePreviousExe(getExeDir() / getStableExeFileName());
+
     if (!runInstancePrelaunchTxt()) return 1;
 
     // Check for updates
     try {
         logMsg("[Updater] Starting update check...");
-        bool updateScheduled = Updater::maybeUpdateAndRescheduleWatcher(workingDir);
-        if (updateScheduled) {
+        if (Updater::maybeUpdate()) {
             Ui::showDialog(
                 toWide(g_projectName + " — Restart Required"),
                 toWide("UPDATE INSTALLED\n\nPlease start the instance again.\n\n"
@@ -2819,6 +2872,8 @@ static int runLauncherMode() {
                 L"Update Installed",
                 760
             );
+            const fs::path updatedExe = getExeDir() / getStableExeFileName();
+            WatcherProcess::spawn(L"\"" + updatedExe.wstring() + L"\" " + WATCHER_ARG, workingDir, workingDir / L"watcher-stdio.log");
             return 1;
         }
     } catch (...) {
@@ -2827,32 +2882,9 @@ static int runLauncherMode() {
 
     // Spawn watcher process
     std::wstring myExe = getExePath().wstring();
-    std::wstring watcherCmd = L"\"" + myExe + L"\" " + WATCHER_ARG;
+    std::wstring watcherCmd = L"\"" + myExe + L"\" " + WATCHER_ARG + WatcherProcess::launcherArgument();
 
-    // Redirect watcher stdout/stderr to log file
-    fs::path stdioLog = workingDir / L"watcher-stdio.log";
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE hLog = CreateFileW(stdioLog.wstring().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    if (hLog != INVALID_HANDLE_VALUE) {
-        si.hStdOutput = hLog;
-        si.hStdError = hLog;
-        si.dwFlags = STARTF_USESTDHANDLES;
-    }
-
-    PROCESS_INFORMATION pi{};
-    BOOL created = CreateProcessW(nullptr, watcherCmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                                  workingDir.wstring().c_str(), &si, &pi);
-    if (hLog != INVALID_HANDLE_VALUE) CloseHandle(hLog);
-
-    if (created) {
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    if (WatcherProcess::spawn(watcherCmd, workingDir, workingDir / L"watcher-stdio.log")) {
         std::cout << "[" << g_projectName << "] Watcher process spawned successfully" << std::endl;
     } else {
         std::cerr << "[" << g_projectName << "] ERROR: Failed to spawn watcher" << std::endl;
@@ -2869,18 +2901,25 @@ static int runLauncherMode() {
 #include "../../common/native_launcher_install.h"
 
 static int runInstallMode() {
-    if (LauncherSupport::isMcsr(resolveInstanceRootDir())) { showMcsrManagedWarning(); return 1; }
-    // Get exe directory and determine instance root
+    const fs::path instanceDir = resolveInstanceRootDir();
+    if (LauncherSupport::isMcsr(instanceDir)) { showMcsrManagedWarning(); return 1; }
     fs::path exeDir = getExeDir();
     fs::path exePath = getExePath();
     std::wstring exeFilename = exePath.filename().wstring();
-
-    // Create/copy stable exe
     std::wstring stableFilename = getStableExeFileName();
     fs::path stableExe = exeDir / stableFilename;
-    if (!iequalsW(exePath.filename().wstring(), stableFilename)) {
+    const bool isStableExe = iequalsW(exeFilename, stableFilename);
+
+    // Nothing is copied or excluded outside an instance. An EXE that is already there is still replaced first,
+    // because the user may have set up the launcher by hand.
+    const bool replacesExe = !isStableExe && fs::exists(stableExe);
+    if (!replacesExe && !checkInstance(instanceDir)) return 1;
+    const WatcherProcess::Turn turn(getWatcherInstance());
+
+    // Create/copy stable exe
+    if (!isStableExe) {
         try {
-            fs::copy_file(exePath, stableExe, fs::copy_options::overwrite_existing);
+            UpdateInstall::copyWithRetry(exePath, stableExe);
             exeFilename = stableFilename;
         } catch (const std::exception& e) {
             Ui::showDialog(
@@ -2898,6 +2937,8 @@ static int runInstallMode() {
         }
     }
 
+    if (replacesExe && !checkInstance(instanceDir)) return 1;
+
     // Prepare DLL folder
     fs::path persistentDllDir = getPreferredPersistentDllDir();
     try { fs::create_directories(persistentDllDir); } catch (...) {}
@@ -2905,7 +2946,7 @@ static int runInstallMode() {
     if (!fs::exists(persistentDllDir)) {
         Ui::showDialog(
             toWide(g_projectName + " — Error"),
-            toWide("Could not create DLL folder:\n" + persistentDllDir.string()),
+            toWide("Could not create DLL folder:\n" + persistentDllDir.u8string()),
             Ui::DialogTone::Error,
             {{IDOK, L"Exit", true}},
             IDOK,
@@ -2918,14 +2959,7 @@ static int runInstallMode() {
 
     // Determine subfolder prefix if exe is in minecraft/.minecraft
     std::string subfolderPrefix;
-    fs::path instanceDir = exeDir;
-    {
-        std::wstring dirName = toLowerW(exeDir.filename().wstring());
-        if (dirName == L"minecraft" || dirName == L".minecraft") {
-            instanceDir = exeDir.parent_path();
-            subfolderPrefix = toUtf8(exeDir.filename().wstring()) + "/";
-        }
-    }
+    if (instanceDir != exeDir) subfolderPrefix = toUtf8(exeDir.filename().wstring()) + "/";
 
     std::string exeRelPath = subfolderPrefix + toUtf8(exeFilename);
     std::string prelaunchCmd = InstanceConfig::buildPreLaunchCommand(exeRelPath);
@@ -2938,12 +2972,9 @@ static int runInstallMode() {
     fs::path jsonFile = instanceDir / L"instance.json";
 
     if (fs::exists(cfgFile)) {
-        InstanceConfig::saveLauncherPaths();
-        auto result = InstanceConfig::killLaunchers()
-            ? InstanceConfig::installPreLaunchCommandCfg(cfgFile, prelaunchCmd)
-            : InstanceConfig::InstallResult{false, "Could not close Prism/MultiMC. Close the launcher and retry."};
+        auto result = InstanceConfig::updateCfgWithLaunchersClosed(cfgFile, prelaunchCmd);
         if (result.success) {
-            InstanceConfig::ensurePrelaunchTxtExists(instanceDir);
+            InstanceConfig::ensurePrelaunchTxtExists();
             showInstallSuccessDialogWithUninstall(cfgFile, instanceDir);
             InstanceConfig::restartLaunchers();
         } else {
@@ -2964,7 +2995,7 @@ static int runInstallMode() {
         std::string atlCmd = prelaunchCmdAtLauncher;
         auto result = InstanceConfig::installPreLaunchCommandJson(jsonFile, atlCmd);
         if (result.success) {
-            InstanceConfig::ensurePrelaunchTxtExists(instanceDir);
+            InstanceConfig::ensurePrelaunchTxtExists();
             showInstallSuccessDialogWithUninstall(jsonFile, instanceDir);
         } else {
             Ui::showDialog(
@@ -2979,24 +3010,6 @@ static int runInstallMode() {
             );
         }
         return result.success ? 0 : 1;
-    } else {
-        Ui::showDialog(
-            toWide(g_projectName + " v" + g_version + " — Setup Required"),
-            toWide("To install " + g_projectName + ":\n\n"
-                   "1. Open your instance folder:\n"
-                   "   - MultiMC: Right-click instance > Instance Folder\n"
-                   "   - Prism: Right-click instance > Folder\n"
-                   "   - ATLauncher: Right-click instance > Open Folder\n"
-                   "   - Modrinth: Instance options > Open folder\n\n"
-                   "2. Drop this EXE into that folder.\n\n"
-                   "3. Double-click this EXE in that folder to install."),
-            Ui::DialogTone::Info,
-            {{IDOK, L"OK", true}},
-            IDOK,
-            true,
-            L"Setup Required",
-            760
-        );
     }
 
     return 1;
@@ -3005,19 +3018,14 @@ static int runInstallMode() {
 // ============================================================================
 // Entry point
 // ============================================================================
-int wmain(int argc, wchar_t* argv[]) {
-    enableHighDpiAwareness();
-
-    // Load branding
-    loadBranding();
-
+static int runMode(int argc, wchar_t* argv[], bool& installing) {
     // Route to mode
     if (hasArg(argc, argv, INFO_ARG)) {
         return runInfoMode();
     }
 
     if (hasArg(argc, argv, WATCHER_ARG)) {
-        return runWatcherMode();
+        return runWatcherMode(WatcherProcess::parseLauncher(argc, argv));
     }
 
     // Check if running from pre-launch or double-clicked
@@ -3030,5 +3038,33 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     // Double-click / install mode
+    installing = true;
     return runInstallMode();
+}
+
+int wmain(int argc, wchar_t* argv[]) {
+    enableHighDpiAwareness();
+
+    // Load branding
+    loadBranding();
+
+    bool installing = false;
+    try {
+        return runMode(argc, argv, installing);
+    } catch (const std::exception& e) {
+        logMsg("[" + g_projectName + "] Unexpected error: " + e.what());
+        if (installing) {
+            Ui::showDialog(
+                toWide(g_projectName + " — Error"),
+                toWide("Installation failed:\n" + std::string(e.what())),
+                Ui::DialogTone::Error,
+                {{IDOK, L"Exit", true}},
+                IDOK,
+                true,
+                L"Installation Failed",
+                760
+            );
+        }
+        return 1;
+    }
 }

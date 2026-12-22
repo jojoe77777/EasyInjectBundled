@@ -2,6 +2,7 @@
 #include "instance_json.h"
 #include <algorithm>
 #include <cctype>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -50,6 +51,58 @@ inline std::vector<std::string> arguments(const std::string &command) {
     }
     return out;
 }
+// Prism and MultiMC restart with the data folder they were started with. Other options are left out, because
+// --launch would start the game.
+inline std::string restartCommand(const std::string &exe, const std::string &command, const std::string &workingDir) {
+    namespace fs = std::filesystem;
+    const auto args = arguments(command);
+    std::string folder;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i].compare(0, 6, "--dir=") == 0)
+            folder = args[i].substr(6);
+        else if ((args[i] == "-d" || args[i] == "--dir") && i + 1 < args.size())
+            folder = args[++i];
+    }
+    // The launcher makes its data folder the working directory. Use that when the option has a relative path.
+    if (!folder.empty() && !fs::u8path(folder).is_absolute()) {
+        const auto current = fs::u8path(workingDir);
+        std::error_code error;
+        const bool isDataFolder = fs::exists(current / "prismlauncher.cfg", error) || fs::exists(current / "multimc.cfg", error);
+        folder = isDataFolder ? workingDir : "";
+    }
+    const std::string quotedExe = "\"" + exe + "\"";
+    if (folder.empty())
+        return quotedExe;
+    // Backslashes before a closing quote have to be doubled.
+    const auto last = folder.find_last_not_of('\\');
+    folder.append(last == std::string::npos ? folder.size() : folder.size() - last - 1, '\\');
+    return quotedExe + " --dir \"" + folder + "\"";
+}
+inline bool isGameFolderName(const std::filesystem::path &folder) {
+    const auto name = folder.filename().wstring();
+    return _wcsicmp(name.c_str(), L"minecraft") == 0 || _wcsicmp(name.c_str(), L".minecraft") == 0;
+}
+// The instance that a folder belongs to. The game folder in an instance is named minecraft or .minecraft, but an
+// instance can have that name too.
+inline std::filesystem::path instanceRoot(const std::filesystem::path &folder) {
+    if (!isGameFolderName(folder))
+        return folder;
+    const auto isInstance = [](const std::filesystem::path &path) {
+        std::error_code error;
+        return std::filesystem::exists(path / "instance.cfg", error) ||
+               std::filesystem::exists(path / "instance.json", error) || path.parent_path().filename() == "profiles";
+    };
+    const auto parent = folder.parent_path();
+    return !isInstance(parent) && isInstance(folder) ? folder : parent;
+}
+// Older versions read the file from the parent folder even if the instance itself is named minecraft.
+inline std::filesystem::path prelaunchFile(const std::filesystem::path &exeFolder) {
+    const auto file = instanceRoot(exeFolder) / "prelaunch.txt", old = exeFolder.parent_path() / "prelaunch.txt";
+    std::error_code error;
+    const bool useOld = isGameFolderName(exeFolder) && !std::filesystem::exists(file, error) &&
+                        std::filesystem::exists(old, error);
+    return useOld ? old : file;
+}
 inline bool isMcsr(const std::filesystem::path &instance) {
     std::ifstream file(instance / L"instance.json", std::ios::binary);
     if (!file)
@@ -58,6 +111,17 @@ inline bool isMcsr(const std::filesystem::path &instance) {
         auto root = InstanceJson::Json::parse(file);
         return root.is_object() && root.contains("lwjglVersion") && root["lwjglVersion"].is_object() &&
                root.contains("minecraftVersion") && root.contains("displayName");
+    } catch (...) {
+        return false;
+    }
+}
+inline bool isGdLauncher(const std::filesystem::path &instance) {
+    std::ifstream file(instance / L"instance.json", std::ios::binary);
+    if (!file)
+        return false;
+    try {
+        auto root = InstanceJson::Json::parse(file);
+        return root.is_object() && root.contains("game_configuration") && root["game_configuration"].is_object();
     } catch (...) {
         return false;
     }
@@ -79,14 +143,24 @@ inline bool isAtLauncher(const std::string &command) {
 inline bool isMinecraft(const std::string &command) {
     auto args = arguments(lower(command));
     for (const auto *entry :
-         {"org.prismlauncher.entrypoint", "org.multimc.entrypoint", "mojangtricksinteldriversforperformance",
-          "net.minecraft.client.main.main", "net.fabricmc.loader.impl.launch.knot.knotclient",
-          "net.fabricmc.loader.launch.knot.knotclient", "org.quiltmc.loader.impl.launch.knot.knotclient",
+         {"org.prismlauncher.entrypoint", "org.multimc.entrypoint", "net.minecraft.client.main.main",
+          "net.fabricmc.loader.impl.launch.knot.knotclient", "net.fabricmc.loader.launch.knot.knotclient",
+          "org.quiltmc.loader.impl.launch.knot.knotclient",
           "net.minecraft.launchwrapper.launch", "cpw.mods.modlauncher.launcher",
           "cpw.mods.bootstraplauncher.bootstraplauncher"}) {
         if (std::find(args.begin(), args.end(), entry) != args.end())
             return true;
     }
-    return false;
+    // Forge and NeoForge changed their main classes several times. Their installers and servers use the same packages,
+    // but only the game client gets an access token.
+    const bool isForge = std::any_of(args.begin(), args.end(), [](const std::string &arg) {
+        return arg.rfind("net.minecraftforge.", 0) == 0 || arg.rfind("net.neoforged.", 0) == 0;
+    });
+    if (isForge && std::find(args.begin(), args.end(), "--accesstoken") != args.end())
+        return true;
+    // Launchers pass this to every Minecraft version, whatever its mod loader is.
+    return std::any_of(args.begin(), args.end(), [](const std::string &arg) {
+        return arg.rfind("-xx:heapdumppath=mojangtricksinteldriversforperformance", 0) == 0;
+    });
 }
 } // namespace LauncherSupport

@@ -1,6 +1,7 @@
 #pragma once
 #include "../third_party/nlohmann/json.hpp"
 #include "../third_party/sqlite/sqlite3.h"
+#include "launcher_support.h"
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -74,6 +75,17 @@ inline bool currentSchema(Database &db) {
     Statement query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_launch_overrides'");
     return query.row();
 }
+// Modrinth App 0.17.4 and later expand variables such as $INST_DIR in hooks. The database does not record the
+// app version, and 0.17.3 has the same migrations as 0.17.4, so look for a later migration.
+inline bool expandsHookVariables(const Profile &profile) {
+    try {
+        Database db(profile.database);
+        Statement query(db, "SELECT 1 FROM _sqlx_migrations WHERE version >= 20260805120000");
+        return query.row();
+    } catch (const std::exception &) {
+        return false;
+    }
+}
 inline bool contains(Database &db, const std::string &path) {
     Statement query(db,
                     currentSchema(db) ? "SELECT 1 FROM instances WHERE path=?" : "SELECT 1 FROM profiles WHERE path=?");
@@ -81,9 +93,7 @@ inline bool contains(Database &db, const std::string &path) {
     return query.row();
 }
 inline std::optional<Profile> detect(const fs::path &directory, const std::vector<fs::path> &extraDatabases = {}) {
-    auto dir = fs::weakly_canonical(directory);
-    if (dir.filename() == L"minecraft" || dir.filename() == L".minecraft")
-        dir = dir.parent_path();
+    const auto dir = LauncherSupport::instanceRoot(fs::weakly_canonical(directory));
     if (dir.parent_path().filename() != L"profiles")
         return {};
     auto candidates = extraDatabases;

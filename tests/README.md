@@ -26,7 +26,9 @@ Java I/O/process tests are skipped on other operating systems.
 
 Native dialog tests use the actual installer UI on a separate, invisible desktop.
 They close two consecutive dialogs with cross-thread Windows button messages and
-fail with a bounded timeout if the modal message loop hangs.
+fail with a bounded timeout if the modal message loop hangs. They also check that
+Enter clicks the button that has the keyboard focus, also after the user switched
+to another window and back.
 
 The launcher parity suite uses real SQLite databases, including both Modrinth
 schemas, JSONB overrides, WAL mode, custom and Unicode paths, a held writer lock,
@@ -37,8 +39,14 @@ The three native frontend suites compile the actual compatibility, reduced, and
 lite installer code. They exercise overwriting an existing command, reinstalling,
 and the Modrinth install/uninstall dialogs on private desktops, and start real child
 processes to verify `prelaunch.txt` quoting, command order, failure handling, and
-that the removed `--run-prelaunch-chain` flags are ignored. These local
-tests do not claim to replace a live launcher/game test on ARM64.
+that the removed `--run-prelaunch-chain` flags are ignored. They also run a full
+update against a local HTTP server, replace a running EXE, start the watcher in
+folders with Unicode names, and reinstall or move the instance while a watcher is
+waiting. They run the installer in folders it cannot use and check that nothing is
+copied there, match game folders through a junction, and uninstall while a stand-in launcher is open.
+The stand-in has its own EXE name, so a real Prism or MultiMC is not closed. The update
+and reinstall tests briefly create the folders `EasyInject-update-test-<pid>` and
+`EasyInjectBundled` in `%USERPROFILE%\.config`. These local tests do not claim to replace a live launcher/game test on ARM64.
 
 After packaging, run `verify-packaging.ps1` against the compatibility and reduced
 JARs/EXEs. Installer GUI validation should also use a backed-up instance: install,

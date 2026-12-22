@@ -20,9 +20,12 @@ static void showInstallSuccessDialogWithUninstall(const fs::path &instanceCfg, c
             return;
         }
 
-        int confirm = Ui::showDialog(toWide(g_projectName + " — Confirm Uninstall"),
-                                     L"Are you sure you want to undo the installation?\n"
-                                     L"This will remove the launcher integration.",
+        const bool isCfg = !uninstall && !iequals(instanceCfg.extension().string(), ".json");
+        std::wstring question = L"Are you sure you want to undo the installation?\n"
+                                L"This will remove the launcher integration.";
+        if (isCfg)
+            question += L"\n\nIf Prism Launcher or MultiMC is running, it will be closed and opened again.";
+        int confirm = Ui::showDialog(toWide(g_projectName + " — Confirm Uninstall"), question,
                                      Ui::DialogTone::Warning, {{IDYES, L"Uninstall", true}, {IDNO, L"Cancel"}}, IDNO,
                                      true, L"Confirm Uninstall", 700);
 
@@ -33,10 +36,10 @@ static void showInstallSuccessDialogWithUninstall(const fs::path &instanceCfg, c
         InstanceConfig::InstallResult uninstallResult;
         if (uninstall) {
             uninstallResult = uninstall();
-        } else if (iequals(toLower(instanceCfg.extension().string()), ".json")) {
-            uninstallResult = InstanceConfig::installPreLaunchCommandJson(instanceCfg, "");
+        } else if (isCfg) {
+            uninstallResult = InstanceConfig::updateCfgWithLaunchersClosed(instanceCfg, "");
         } else {
-            uninstallResult = InstanceConfig::installPreLaunchCommandCfg(instanceCfg, "");
+            uninstallResult = InstanceConfig::installPreLaunchCommandJson(instanceCfg, "");
         }
 
         if (uninstallResult.success) {
