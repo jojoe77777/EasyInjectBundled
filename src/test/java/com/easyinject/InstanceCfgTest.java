@@ -67,15 +67,24 @@ class InstanceCfgTest {
     }
 
     @Test
-    void uninstallClearsBothCorrectAndMisplacedHooksInGeneral() {
+    void uninstallRemovesHooksAndOverrideFromEverySection() {
         List<String> input = Arrays.asList("[General]", "PreLaunchCommand=current", "[UI]",
             "PreLaunchCommand=stale", "OverrideCommands=true", "layout=saved");
-        List<String> expected = Arrays.asList("[General]", "PreLaunchCommand=", "OverrideCommands=true",
-            "[UI]", "layout=saved");
+        List<String> expected = Arrays.asList("[General]", "[UI]", "layout=saved");
         assertEquals(expected, InstanceCfg.update(input, ""));
         assertEquals(expected, InstanceCfg.update(input, null));
         List<String> untouched = Arrays.asList("[General]", "name=other", "[UI]", "layout=saved");
         assertEquals(untouched, InstanceCfg.update(untouched, ""));
         assertNull(InstanceCfg.preLaunchCommand(untouched));
+        assertEquals(untouched, InstanceCfg.update(InstanceCfg.update(untouched, COMMAND), ""));
+        List<String> overrideOnly = Arrays.asList("[General]", "OverrideCommands=true", "name=other");
+        assertEquals(overrideOnly, InstanceCfg.update(overrideOnly, ""));
+    }
+
+    @Test
+    void uninstallKeepsTheOverrideForTheUsersOtherCommands() {
+        assertEquals(Arrays.asList("[General]", "OverrideCommands=true", "PostExitCommand=", "WrapperCommand=gamescope"),
+            InstanceCfg.update(Arrays.asList("[General]", PRE, "OverrideCommands=true", "PostExitCommand=",
+                "WrapperCommand=gamescope"), ""));
     }
 }

@@ -35,12 +35,13 @@ inline std::string preLaunchCommand(const std::vector<std::string>& lines) {
     return misplaced;
 }
 
-// Repair legacy entries in other sections as well as installing into General.
+// Repair legacy entries in other sections as well as installing into General. An empty command uninstalls.
 inline std::vector<std::string> update(const std::vector<std::string>& lines, const std::string& command) {
     std::vector<std::string> updated;
     size_t insertion = std::string::npos;
     bool hadPreLaunch = false;
     bool hadOverride = false;
+    bool hasOtherCommands = false;
     for (const auto& line : lines) {
         const auto name = key(line);
         if (name == "PreLaunchCommand") {
@@ -48,6 +49,8 @@ inline std::vector<std::string> update(const std::vector<std::string>& lines, co
         } else if (name == "OverrideCommands") {
             hadOverride = true;
         } else {
+            const bool otherCommand = name == "WrapperCommand" || name == "PostExitCommand";
+            if (otherCommand && !normalized(line.substr(line.find('=') + 1)).empty()) hasOtherCommands = true;
             updated.push_back(line);
             if (insertion == std::string::npos && normalized(line) == "[General]") {
                 insertion = updated.size();
@@ -56,7 +59,9 @@ inline std::vector<std::string> update(const std::vector<std::string>& lines, co
     }
 
     const bool installing = !normalized(command).empty();
-    if (!installing && !hadPreLaunch && !hadOverride) return updated;
+    if (!installing && !hadPreLaunch) return lines;
+    // An override without commands would still hide the launcher's global commands.
+    if (!installing && !(hadOverride && hasOtherCommands)) return updated;
     if (insertion == std::string::npos) {
         std::string header = "[General]";
         if (!updated.empty() && updated.front().compare(0, 3, "\xEF\xBB\xBF") == 0) {
@@ -66,12 +71,10 @@ inline std::vector<std::string> update(const std::vector<std::string>& lines, co
         updated.insert(updated.begin(), header);
         insertion = 1;
     }
-    if (installing || hadPreLaunch) {
+    if (installing) {
         updated.insert(updated.begin() + insertion++, "PreLaunchCommand=" + command);
     }
-    if (installing || hadOverride) {
-        updated.insert(updated.begin() + insertion, "OverrideCommands=true");
-    }
+    updated.insert(updated.begin() + insertion, "OverrideCommands=true");
     return updated;
 }
 

@@ -34,9 +34,15 @@ int main() {
         check("sectionless BOM", InstanceCfg::update({"\xEF\xBB\xBFname=legacy"}, command),
             {"\xEF\xBB\xBF[General]", pre, enable, "name=legacy"});
         check("uninstall repairs misplaced keys", InstanceCfg::update(broken, ""),
-            {"[General]", "PreLaunchCommand=", enable, "name=1.16.1", "[UI]", "layout=saved"});
+            {"[General]", "name=1.16.1", "[UI]", "layout=saved"});
+        check("uninstall gives back the global commands", InstanceCfg::update(InstanceCfg::update(fresh, command), ""), fresh);
+        const Lines wrapped = {"[General]", pre, enable, "PostExitCommand=", "WrapperCommand=gamescope", "name=1.16.1"};
+        check("uninstall keeps the user's other commands", InstanceCfg::update(wrapped, ""),
+            {"[General]", enable, "PostExitCommand=", "WrapperCommand=gamescope", "name=1.16.1"});
+        const Lines overrideOnly = {"[General]", enable, "name=1.16.1"};
+        check("uninstall without a command changes nothing", InstanceCfg::update(overrideOnly, ""), overrideOnly);
         check("uninstall untouched config", InstanceCfg::update(fresh, ""), fresh);
-        std::cout << "11 instance.cfg regression cases passed\n";
+        std::cout << "14 instance.cfg regression cases passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Failed: " << error.what() << '\n';

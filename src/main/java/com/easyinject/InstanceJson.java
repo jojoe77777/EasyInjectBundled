@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.google.gson.Strictness;
 
 final class InstanceJson {
@@ -20,6 +21,18 @@ final class InstanceJson {
         return object;
     }
 
+    /** GDLauncher also has an instance.json, but ignores the hook that ATLauncher reads from it. */
+    static boolean isGdLauncher(java.io.File instanceJson) {
+        try {
+            JsonElement root = JsonParser.parseString(new String(
+                java.nio.file.Files.readAllBytes(instanceJson.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+            JsonElement game = root.getAsJsonObject().get("game_configuration");
+            return game != null && game.isJsonObject();
+        } catch (java.io.IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
     static String preLaunchCommand(JsonObject root) {
         if (!root.has("launcher")) return null;
         JsonElement command = root.getAsJsonObject("launcher").get("preLaunchCommand");
@@ -30,18 +43,29 @@ final class InstanceJson {
         return command.getAsString();
     }
 
+    /**
+     * An empty command uninstalls. ATLauncher cannot start an instance whose command is an empty string, and
+     * uses its global settings for keys that are missing.
+     */
     static String update(JsonObject root, String command) {
         JsonObject result = root.deepCopy();
         boolean installing = command != null && !command.trim().isEmpty();
         if (installing && !result.has("launcher")) result.add("launcher", new JsonObject());
         if (result.has("launcher")) {
             JsonObject launcher = result.getAsJsonObject("launcher");
-            if (installing || launcher.has("preLaunchCommand")) {
-                launcher.addProperty("preLaunchCommand", command == null ? "" : command);
+            if (installing) {
+                launcher.addProperty("preLaunchCommand", command);
+                launcher.addProperty("enableCommands", true);
+            } else if (launcher.remove("preLaunchCommand") != null
+                && !hasCommand(launcher, "postExitCommand") && !hasCommand(launcher, "wrapperCommand")) {
+                launcher.remove("enableCommands");
             }
-            // Uninstall must not turn on previously disabled commands.
-            if (installing) launcher.addProperty("enableCommands", true);
         }
         return JSON.toJson(result) + System.lineSeparator();
+    }
+
+    private static boolean hasCommand(JsonObject launcher, String name) {
+        JsonElement command = launcher.get(name);
+        return command != null && command.isJsonPrimitive() && !command.getAsString().trim().isEmpty();
     }
 }

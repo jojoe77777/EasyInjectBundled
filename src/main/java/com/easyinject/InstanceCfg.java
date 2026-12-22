@@ -41,11 +41,13 @@ final class InstanceCfg {
         return misplaced;
     }
 
+    /** An empty command uninstalls. */
     static List<String> update(List<String> lines, String command) {
         List<String> updated = new ArrayList<String>();
         int insertion = -1;
         boolean hadPreLaunch = false;
         boolean hadOverride = false;
+        boolean hasOtherCommands = false;
         for (String line : lines) {
             String name = key(line);
             if (name.equals("PreLaunchCommand")) {
@@ -53,6 +55,10 @@ final class InstanceCfg {
             } else if (name.equals("OverrideCommands")) {
                 hadOverride = true;
             } else {
+                if ((name.equals("WrapperCommand") || name.equals("PostExitCommand"))
+                    && !line.substring(line.indexOf('=') + 1).trim().isEmpty()) {
+                    hasOtherCommands = true;
+                }
                 updated.add(line);
                 if (insertion < 0 && "General".equals(section(line))) {
                     insertion = updated.size();
@@ -61,7 +67,9 @@ final class InstanceCfg {
         }
 
         boolean installing = command != null && !command.trim().isEmpty();
-        if (!installing && !hadPreLaunch && !hadOverride) return updated;
+        if (!installing && !hadPreLaunch) return lines;
+        // An override without commands would still hide the launcher's global commands.
+        if (!installing && !(hadOverride && hasOtherCommands)) return updated;
         if (insertion < 0) {
             // A sectionless file's existing keys also belong to General.
             String header = "[General]";
@@ -72,12 +80,10 @@ final class InstanceCfg {
             updated.add(0, header);
             insertion = 1;
         }
-        if (installing || hadPreLaunch) {
-            updated.add(insertion++, "PreLaunchCommand=" + (command == null ? "" : command));
+        if (installing) {
+            updated.add(insertion++, "PreLaunchCommand=" + command);
         }
-        if (installing || hadOverride) {
-            updated.add(insertion, "OverrideCommands=true");
-        }
+        updated.add(insertion, "OverrideCommands=true");
         return updated;
     }
 }

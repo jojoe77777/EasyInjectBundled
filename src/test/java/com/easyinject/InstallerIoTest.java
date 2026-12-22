@@ -37,10 +37,18 @@ class InstallerIoTest {
     @Test void uninstallPreservesOtherHooksAndEnableFlag() {
         JsonObject root = InstanceJson.parse("{\"launcher\":{\"enableCommands\":false,\"preLaunchCommand\":\"old\",\"postExitCommand\":\"keep\"}}");
         JsonObject result = InstanceJson.parse(InstanceJson.update(root, ""));
-        assertEquals("", InstanceJson.preLaunchCommand(result));
+        assertFalse(result.getAsJsonObject("launcher").has("preLaunchCommand"));
         assertFalse(result.getAsJsonObject("launcher").get("enableCommands").getAsBoolean());
         assertEquals("keep", result.getAsJsonObject("launcher").get("postExitCommand").getAsString());
         assertEquals(InstanceJson.parse("{}"), InstanceJson.parse(InstanceJson.update(InstanceJson.parse("{}"), "")));
+    }
+
+    @Test void uninstallGivesBackTheLaunchersGlobalCommands() {
+        JsonObject root = InstanceJson.parse("{\"launcher\":{\"postExitCommand\":\"\",\"wrapperCommand\":null}}");
+        JsonObject installed = InstanceJson.parse(InstanceJson.update(root, "hook"));
+        assertEquals(root, InstanceJson.parse(InstanceJson.update(installed, "")));
+        JsonObject noHook = InstanceJson.parse("{\"launcher\":{\"enableCommands\":true}}");
+        assertEquals(noHook, InstanceJson.parse(InstanceJson.update(noHook, "")));
     }
 
     @Test void malformedJsonIsRejected() {

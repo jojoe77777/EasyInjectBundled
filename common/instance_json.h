@@ -19,13 +19,25 @@ inline std::string preLaunchCommand(const Json& root) {
     return launcher["preLaunchCommand"].get<std::string>();
 }
 
+inline bool hasCommand(const Json& launcher, const char* key) {
+    return launcher.contains(key) && launcher[key].is_string() &&
+        launcher[key].get_ref<const std::string&>().find_first_not_of(" \t\r\n") != std::string::npos;
+}
+
+// An empty command uninstalls. ATLauncher cannot start an instance whose command is an empty string, and
+// uses its global settings for keys that are missing.
 inline std::string update(Json root, const std::string& command) {
     const bool installing = !command.empty();
     if (installing && !root.contains("launcher")) root["launcher"] = Json::object();
     if (root.contains("launcher")) {
         auto& launcher = root["launcher"];
-        if (installing || launcher.contains("preLaunchCommand")) launcher["preLaunchCommand"] = command;
-        if (installing) launcher["enableCommands"] = true;
+        if (installing) {
+            launcher["preLaunchCommand"] = command;
+            launcher["enableCommands"] = true;
+        } else if (launcher.erase("preLaunchCommand") && !hasCommand(launcher, "postExitCommand") &&
+                   !hasCommand(launcher, "wrapperCommand")) {
+            launcher.erase("enableCommands");
+        }
     }
     return root.dump(4) + "\n";
 }
