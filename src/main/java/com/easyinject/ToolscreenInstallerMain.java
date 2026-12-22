@@ -17,6 +17,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
@@ -310,7 +311,7 @@ public final class ToolscreenInstallerMain {
         if (name == null || url == null) {
             return null;
         }
-        return new Asset(name, url, size);
+        return new Asset(name, url, size, optString(o, "digest"));
     }
 
     private static String optString(JsonObject obj, String key) {
@@ -395,11 +396,9 @@ public final class ToolscreenInstallerMain {
                         }
                     });
 
-                    try {
-                        Files.move(tempFile.toPath(), outFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-                    } catch (IOException atomicMoveError) {
-                        Files.move(tempFile.toPath(), outFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    }
+                    DownloadCheck.requireValidJar(tempFile, asset.size, asset.digest);
+
+                    moveIntoPlace(tempFile.toPath(), outFile.toPath());
                     result[0] = new DownloadResult(true, "OK");
                 } catch (Exception e) {
                     result[0] = new DownloadResult(false, e.getMessage() != null ? e.getMessage() : "Download failed");
@@ -444,6 +443,30 @@ public final class ToolscreenInstallerMain {
             return new DownloadResult(false, "Downloaded file is missing or empty");
         }
         return result[0];
+    }
+
+    /** Only an atomic move keeps the installed JAR when the move fails: the other kind deletes it first. */
+    static void moveIntoPlace(Path source, Path target) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                return;
+            } catch (IOException e) {
+                // Virus scanners can hold a new file open for a moment.
+                if (attempt < 20) {
+                    try {
+                        Thread.sleep(250);
+                        continue;
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if (!Files.exists(target)) throw e;
+                // A watcher left from a cancelled launch keeps the old JAR open until the launcher closes.
+                throw new IOException(TARGET_FILE_NAME + " could not be replaced. Close the game and your launcher, "
+                    + "wait a few seconds, then run this downloader again.", e);
+            }
+        }
     }
 
     private interface ProgressCallback {
@@ -510,6 +533,7 @@ public final class ToolscreenInstallerMain {
                     cb.onProgress(read, total);
                 }
             }
+            DownloadCheck.requireSize(read, total);
         } finally {
             try {
                 in.close();
@@ -584,11 +608,13 @@ public final class ToolscreenInstallerMain {
         final String name;
         final String browserDownloadUrl;
         final long size;
+        final String digest;
 
-        Asset(String name, String browserDownloadUrl, long size) {
+        Asset(String name, String browserDownloadUrl, long size, String digest) {
             this.name = name;
             this.browserDownloadUrl = browserDownloadUrl;
             this.size = size;
+            this.digest = digest;
         }
     }
 

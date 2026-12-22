@@ -73,7 +73,7 @@
                                 <exclude>net.fabricmc:fabric-loader</exclude><exclude>net.java.dev.jna:jna</exclude><exclude>net.java.dev.jna:jna-platform</exclude><exclude>org.xerial:sqlite-jdbc</exclude>
                             </excludes></artifactSet>
                             <filters><filter><artifact>${project.groupId}:${project.artifactId}</artifact><includes>
-                                <include>branding.properties</include><include>com/easyinject/BuildVariant.class</include>
+                                <include>branding.properties</include><include>com/easyinject/BuildVariant.class</include><include>com/easyinject/DownloadCheck.class</include>
                                 <include>com/easyinject/ToolscreenInstallerMain.class</include><include>com/easyinject/ToolscreenInstallerMain$*.class</include>
                             </includes></filter></filters>
                             <transformers><transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer"><mainClass>com.easyinject.ToolscreenInstallerMain</mainClass></transformer></transformers>

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "generated_config.h"
+#include "../../common/update_install.h"
 
 namespace fs = std::filesystem;
 
@@ -80,6 +81,7 @@ struct HttpResponse {
 struct Asset {
     std::string name;
     std::string downloadUrl;
+    long long size = -1;
 };
 
 static std::wstring toWide(const std::string& value) {
@@ -236,6 +238,20 @@ static std::string getString(const std::string& json, const std::string& key) {
         result.push_back(c);
     }
     return result;
+}
+
+static long long getNumber(const std::string& json, const std::string& key) {
+    std::string search = "\"" + key + "\"";
+    auto pos = json.find(search);
+    if (pos == std::string::npos) return -1;
+    pos += search.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == ':' || json[pos] == '\t'))
+        pos++;
+    std::string num;
+    while (pos < json.size() && ((json[pos] >= '0' && json[pos] <= '9') || json[pos] == '-'))
+        num += json[pos++];
+    if (num.empty()) return -1;
+    try { return std::stoll(num); } catch (...) { return -1; }
 }
 
 static std::vector<std::string> getAssetsArray(const std::string& json) {
@@ -528,6 +544,11 @@ static bool downloadToFile(
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connection);
     WinHttpCloseHandle(session);
+    // A dropped connection ends the loop like a finished download does.
+    if (output.fail() || (totalBytes > 0 && totalRead != totalBytes)) {
+        errorMessage = L"The download was cut off. Please try again.";
+        return false;
+    }
     return true;
 }
 
@@ -539,28 +560,28 @@ static Asset chooseAsset(const std::vector<std::string>& assets, const std::stri
     for (const std::string& assetJson : assets) {
         std::string name = Json::getString(assetJson, "name");
         if (!name.empty() && _stricmp(name.c_str(), canonicalName.c_str()) == 0) {
-            return {name, Json::getString(assetJson, "browser_download_url")};
+            return {name, Json::getString(assetJson, "browser_download_url"), Json::getNumber(assetJson, "size")};
         }
     }
 
     for (const std::string& assetJson : assets) {
         std::string name = Json::getString(assetJson, "name");
         if (!name.empty() && _stricmp(name.c_str(), targetName.c_str()) == 0) {
-            return {name, Json::getString(assetJson, "browser_download_url")};
+            return {name, Json::getString(assetJson, "browser_download_url"), Json::getNumber(assetJson, "size")};
         }
     }
 
     for (const std::string& assetJson : assets) {
         std::string name = Json::getString(assetJson, "name");
         if (!name.empty() && std::regex_match(name, exeRegex)) {
-            return {name, Json::getString(assetJson, "browser_download_url")};
+            return {name, Json::getString(assetJson, "browser_download_url"), Json::getNumber(assetJson, "size")};
         }
     }
 
     for (const std::string& assetJson : assets) {
         std::string name = Json::getString(assetJson, "name");
         if (endsWithInsensitive(name, ".exe")) {
-            return {name, Json::getString(assetJson, "browser_download_url")};
+            return {name, Json::getString(assetJson, "browser_download_url"), Json::getNumber(assetJson, "size")};
         }
     }
 
@@ -591,9 +612,12 @@ static bool moveIntoPlace(const fs::path& sourceFile, const fs::path& targetFile
     if (MoveFileExW(sourceFile.c_str(), targetFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
     }
-    if (CopyFileW(sourceFile.c_str(), targetFile.c_str(), FALSE)) {
+    try {
+        // A watcher left from a cancelled launch can still run from the old EXE.
+        UpdateInstall::replaceExe(sourceFile, targetFile);
         DeleteFileW(sourceFile.c_str());
         return true;
+    } catch (const std::exception&) {
     }
     errorMessage = L"The download completed, but Toolscreen.exe could not be written in the downloader folder.";
     return false;
@@ -666,6 +690,14 @@ static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
         return 1;
     }
 
+    // Without a Content-Length, a dropped connection looks like the end of the file.
+    if (asset.size > 0 && fs::file_size(tempFile) != static_cast<uintmax_t>(asset.size)) {
+        std::error_code ignored;
+        fs::remove(tempFile, ignored);
+        postCompletion(context->hwnd, false, L"The download was cut off. Please try again.");
+        return 1;
+    }
+
     postStatus(context->hwnd, L"Finalizing Toolscreen.exe...");
 
     std::wstring moveError;
@@ -696,7 +728,7 @@ static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     case WM_NCCREATE: {
         CREATESTRUCTW* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-        return TRUE;
+        return DefWindowProcW(hwnd, message, wParam, lParam);
     }
     case WM_CREATE: {
         state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
