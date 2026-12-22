@@ -38,6 +38,11 @@ public class WindowsNative {
 
     // Wait constants
     public static final int INFINITE = 0xFFFFFFFF;
+    public static final int WAIT_OBJECT_0 = 0;
+    public static final int WAIT_TIMEOUT = 0x102;
+
+    public static final int STD_OUTPUT_HANDLE = -11;
+    public static final int FILE_TYPE_PIPE = 3;
 
     /**
      * Extended Kernel32 interface with additional functions for DLL injection.
@@ -66,6 +71,10 @@ public class WindowsNative {
                                    Pointer lpStartAddress, Pointer lpParameter, int dwCreationFlags, IntByReference lpThreadId);
         
         int WaitForSingleObject(HANDLE hHandle, int dwMilliseconds);
+        boolean GetExitCodeThread(HANDLE hThread, IntByReference lpExitCode);
+
+        HANDLE GetStdHandle(int nStdHandle);
+        int GetFileType(HANDLE hFile);
         
         HMODULE GetModuleHandleW(String lpModuleName);
         // Note: GetProcAddress needs ANSI encoding - use Kernel32Ascii interface

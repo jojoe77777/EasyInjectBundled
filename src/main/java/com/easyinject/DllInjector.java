@@ -126,6 +126,7 @@ public class DllInjector {
             return InjectionResult.failure("VirtualAllocEx failed: " + getErrorMessage(error), error);
         }
 
+        boolean pathInUse = false;
         try {
             // Write DLL path to allocated memory
             IntByReference bytesWritten = new IntByReference();
@@ -173,15 +174,31 @@ public class DllInjector {
 
             try {
                 // Wait for the thread to complete (10 second timeout)
-                kernel32.WaitForSingleObject(hThread, 10000);
+                int wait = kernel32.WaitForSingleObject(hThread, 10000);
+                if (wait != WindowsNative.WAIT_OBJECT_0) {
+                    int error = wait == WindowsNative.WAIT_TIMEOUT ? 0 : kernel32.GetLastError();
+                    pathInUse = true;
+                    return InjectionResult.failure(wait == WindowsNative.WAIT_TIMEOUT
+                        ? "LoadLibraryW did not finish within 10 seconds (it may still complete)"
+                        : "WaitForSingleObject failed: " + getErrorMessage(error), error);
+                }
+
+                // The exit code is the low half of the module handle, or 0 if the DLL was not loaded.
+                IntByReference exitCode = new IntByReference();
+                if (kernel32.GetExitCodeThread(hThread, exitCode) && exitCode.getValue() == 0) {
+                    return InjectionResult.failure(
+                        "LoadLibraryW failed in the target (DLL blocked, missing dependency or wrong architecture)", 0);
+                }
                 return InjectionResult.success();
             } finally {
                 kernel32.CloseHandle(hThread);
             }
 
         } finally {
-            // Free the allocated memory
-            kernel32.VirtualFreeEx(hProcess, remoteMem, new SIZE_T(0), WindowsNative.MEM_RELEASE);
+            // Free the allocated memory, unless the remote thread may still read it
+            if (!pathInUse) {
+                kernel32.VirtualFreeEx(hProcess, remoteMem, new SIZE_T(0), WindowsNative.MEM_RELEASE);
+            }
         }
     }
 
