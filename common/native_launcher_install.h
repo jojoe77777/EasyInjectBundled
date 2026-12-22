@@ -39,12 +39,11 @@ static std::optional<int> installModrinth(const fs::path &instanceDir, const fs:
         auto profile = Modrinth::detect(instanceDir, modrinthDatabases());
         if (!profile)
             return {};
-        auto isOurs = [](const std::string &value) { return Prelaunch::isOurs(value, g_projectName); };
-        Modrinth::update(*profile, "\"" + stableExe.u8string() + "\" --prelaunch", isOurs);
+        Modrinth::update(*profile, "\"" + stableExe.u8string() + "\" --prelaunch");
         InstanceConfig::ensurePrelaunchTxtExists(instanceDir);
-        showInstallSuccessDialogWithUninstall({}, instanceDir, [profile, isOurs] {
+        showInstallSuccessDialogWithUninstall({}, instanceDir, [profile] {
             try {
-                Modrinth::update(*profile, std::nullopt, isOurs);
+                Modrinth::update(*profile, std::nullopt);
                 return InstanceConfig::InstallResult{true, ""};
             } catch (const std::exception &e) {
                 return InstanceConfig::InstallResult{false, e.what()};

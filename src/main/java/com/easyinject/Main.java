@@ -70,7 +70,6 @@ public class Main {
     private static final String WATCHER_ARG = "--watcher";
     private static final String INFO_ARG = "--info";
     private static final String PRELAUNCH_ARG = "--prelaunch";
-    private static final String FORWARDED_PRELAUNCH_CHAIN_ARG = "--run-prelaunch-chain";
     private static final String DEFENDER_ELEVATED_ENSURE_ARG = "--defender-elevated-ensure";
     // <compatibility-policy>
     private static final String DEFENDER_ELEVATED_SELFJAR_ARG = "--defender-elevated-selfjar";
@@ -189,7 +188,7 @@ public class Main {
             // Check if running from pre-launch (has --prelaunch flag or INST_ID env var) or double-clicked
             String instId = System.getenv("INST_ID");
             if (hasArgument(args, PRELAUNCH_ARG) || (instId != null && !instId.isEmpty())) {
-                System.exit(runLauncherMode(args));
+                System.exit(runLauncherMode());
             } else {
                 System.exit(showDoubleClickWarning());
             }
@@ -345,13 +344,11 @@ public class Main {
     private static class ModrinthHook {
         final boolean currentSchema;
         final String instanceId;
-        final String existingValue;
         final JsonObject overrides;
 
-        ModrinthHook(boolean currentSchema, String instanceId, String existingValue, JsonObject overrides) {
+        ModrinthHook(boolean currentSchema, String instanceId, JsonObject overrides) {
             this.currentSchema = currentSchema;
             this.instanceId = instanceId;
-            this.existingValue = existingValue;
             this.overrides = overrides;
         }
     }
@@ -454,12 +451,6 @@ public class Main {
         return n.equals("minecraft") || n.equals(".minecraft");
     }
 
-    private static boolean isOurModrinthHook(String value) {
-        return value != null
-            && value.contains(getStableSelfJarFileName())
-            && value.contains(PRELAUNCH_ARG);
-    }
-
     private static String escapeForErrorDialog(String s) {
         if (s == null) return "";
         String trimmed = s.length() > 200 ? s.substring(0, 200) + "…" : s;
@@ -485,10 +476,6 @@ public class Main {
         return withModrinthDb(modrinth, conn -> {
             ModrinthHook hook = readModrinthHook(conn, modrinth.profilePath);
             if (hook == null) return profileNotFound(modrinth.profilePath);
-            String existing = hook.existingValue;
-            if (existing != null && !existing.trim().isEmpty() && !isOurModrinthHook(existing)) {
-                return foreignHookError(modrinth, existing);
-            }
             return writeModrinthHook(conn, modrinth.profilePath, hook, modrinthWrapperCommand(stableJar, hook.currentSchema));
         });
     }
@@ -559,17 +546,15 @@ public class Main {
                 try (java.sql.ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) return null;
                     JsonObject overrides = parseModrinthOverrides(rs.getString(2));
-                    JsonObject hooks = getModrinthHooks(overrides, false);
-                    String existing = hooks == null ? null : jsonString(hooks.get("pre_launch"));
-                    return new ModrinthHook(true, rs.getString(1), existing, overrides);
+                    return new ModrinthHook(true, rs.getString(1), overrides);
                 }
             }
         }
         try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                "SELECT override_hook_pre_launch FROM profiles WHERE path = ?")) {
+                "SELECT path FROM profiles WHERE path = ?")) {
             ps.setString(1, profilePath);
             try (java.sql.ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? new ModrinthHook(false, null, rs.getString(1), null) : null;
+                return rs.next() ? new ModrinthHook(false, null, null) : null;
             }
         }
     }
@@ -623,21 +608,9 @@ public class Main {
         return hooks;
     }
 
-    private static String jsonString(JsonElement value) {
-        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
-            ? value.getAsString() : null;
-    }
-
     private static InstallResult profileNotFound(String profilePath) {
         return new InstallResult(false,
             "Modrinth instance '" + escapeForErrorDialog(profilePath) + "' not found in database.");
-    }
-
-    private static InstallResult foreignHookError(ModrinthInstance modrinth, String existing) {
-        return new InstallResult(false,
-            "Modrinth instance '" + escapeForErrorDialog(modrinth.profilePath) + "' already has a pre-launch hook set:" +
-            "<br><br><code>" + escapeForErrorDialog(existing) + "</code><br><br>" +
-            "Remove it via Modrinth's instance options before installing.");
     }
 
     /**
@@ -2797,35 +2770,10 @@ public class Main {
     }
 
     /**
-     * Result of merging an existing PreLaunchCommand with the new command.
-     */
-    private static class MergeResult {
-        boolean proceed;
-        String mergedCommand;
-
-        MergeResult(boolean proceed, String mergedCommand) {
-            this.proceed = proceed;
-            this.mergedCommand = mergedCommand;
-        }
-    }
-
-    /**
-     * Install the PreLaunchCommand into instance.cfg (MultiMC/Prism).
+     * Install the PreLaunchCommand into instance.cfg (MultiMC/Prism), overwriting any existing command.
      */
     private static InstallResult installPreLaunchCommand(File instanceCfg, String command) {
         try {
-            List<String> lines = Files.readAllLines(instanceCfg.toPath(), StandardCharsets.UTF_8);
-            String existingPreLaunch = InstanceCfg.preLaunchCommand(lines);
-
-            String mergedCommand = command;
-            if (command != null && !command.trim().isEmpty()) {
-                MergeResult mergeResult = resolvePrismPreLaunchCommand(existingPreLaunch, command);
-                if (!mergeResult.proceed) {
-                    return new InstallResult(false, "Installation cancelled by user.");
-                }
-                mergedCommand = mergeResult.mergedCommand;
-            }
-
             if (command != null && !command.trim().isEmpty()) {
                 InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
                 if (!closeResult.success) {
@@ -2833,9 +2781,9 @@ public class Main {
                 }
             }
 
-            // The launcher may have flushed settings while closing.
-            lines = Files.readAllLines(instanceCfg.toPath(), StandardCharsets.UTF_8);
-            List<String> updated = InstanceCfg.update(lines, mergedCommand);
+            // Read after closing: the launcher may flush settings on exit.
+            List<String> lines = Files.readAllLines(instanceCfg.toPath(), StandardCharsets.UTF_8);
+            List<String> updated = InstanceCfg.update(lines, command);
             ConfigFile.writeLines(instanceCfg.toPath(), updated);
 
             return new InstallResult(true, null);
@@ -2846,85 +2794,13 @@ public class Main {
     }
 
     /**
-     * Resolve Prism/MultiMC pre-launch command. Since Prism supports only one
-     * pre-launch command, non-EasyInject commands are forwarded as arguments to our JAR.
-     */
-    private static MergeResult resolvePrismPreLaunchCommand(String existingCommand, String newCommand) {
-        if (newCommand == null) {
-            return new MergeResult(true, "");
-        }
-
-        String baseCommand = unwrapCmdWrapper(newCommand).trim();
-        if (baseCommand.isEmpty()) {
-            return new MergeResult(true, "");
-        }
-
-        String existing = existingCommand != null ? existingCommand.trim() : "";
-        if (existing.isEmpty()) {
-            return new MergeResult(true, baseCommand);
-        }
-
-        List<String> parts = splitPreLaunchCommands(existing);
-        if (parts.isEmpty()) {
-            return new MergeResult(true, baseCommand);
-        }
-
-        List<String> directNonOurs = new ArrayList<String>();
-        List<String> forwardedFromOurOld = new ArrayList<String>();
-
-        for (String part : parts) {
-            if (isOurPreLaunchSegment(part)) {
-                String forwarded = extractForwardedPreLaunchChainFromSegment(part);
-                if (!forwarded.isEmpty()) {
-                    forwardedFromOurOld.add(forwarded);
-                }
-            } else {
-                directNonOurs.add(part);
-            }
-        }
-
-        List<String> allForwarded = new ArrayList<String>();
-        allForwarded.addAll(directNonOurs);
-        allForwarded.addAll(forwardedFromOurOld);
-
-        if (allForwarded.isEmpty()) {
-            return new MergeResult(true, baseCommand);
-        }
-
-        String forwardedChain = joinPreLaunchCommands(allForwarded);
-        String escapedForwarded = escapeForwardedPreLaunchChain(forwardedChain);
-        String keepCommand = baseCommand + " " + FORWARDED_PRELAUNCH_CHAIN_ARG + " \\\"" + escapedForwarded + "\\\"";
-        String replaceCommand = baseCommand;
-
-        // If only previously-forwarded commands exist (no direct external command in cfg), keep silently.
-        if (directNonOurs.isEmpty()) {
-            return new MergeResult(true, keepCommand);
-        }
-
-        int choice = showPrismPreLaunchMergeChoice(existing, keepCommand, replaceCommand);
-        if (choice == 0) {
-            return new MergeResult(true, keepCommand);
-        }
-        if (choice == 1) {
-            return new MergeResult(true, replaceCommand);
-        }
-
-        return new MergeResult(false, existing);
-    }
-
-    /**
-     * Install the PreLaunchCommand into instance.json (ATLauncher).
+     * Install the PreLaunchCommand into instance.json (ATLauncher), overwriting any existing command.
      * Sets "enableCommands": true and "preLaunchCommand": "<command>" inside the "launcher" object.
      */
     private static InstallResult installPreLaunchCommandJson(File instanceJson, String command) {
         try {
             JsonObject root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            String existingPreLaunch = InstanceJson.preLaunchCommand(root);
-            String mergedCommand = command;
             if (command != null && !command.trim().isEmpty()) {
-                MergeResult mergeResult = mergePreLaunchCommand(existingPreLaunch, command);
-                if (!mergeResult.proceed) return new InstallResult(false, "Installation cancelled by user.");
-                mergedCommand = mergeResult.mergedCommand;
                 InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
                 if (!closeResult.success) return closeResult;
                 if (!AtLauncherSupport.ensureClosedInteractive())
@@ -2932,139 +2808,11 @@ public class Main {
                 // Closing a launcher may flush its settings. Preserve those final changes.
                 root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
             }
-            ConfigFile.write(instanceJson.toPath(), InstanceJson.update(root, mergedCommand));
+            ConfigFile.write(instanceJson.toPath(), InstanceJson.update(root, command));
             return new InstallResult(true, null);
         } catch (Exception e) {
             return new InstallResult(false, e.getMessage());
         }
-    }
-
-    /**
-     * Merge an existing pre-launch command with the new EasyInject command.
-     */
-    private static MergeResult mergePreLaunchCommand(String existingCommand, String newCommand) {
-        // Use the same single-command forwarding behavior for all launchers.
-        return resolvePrismPreLaunchCommand(existingCommand, newCommand);
-    }
-
-    /**
-     * Split a pre-launch command string into individual commands.
-     * Supports command chains joined by "&&" and ";".
-     */
-    private static List<String> splitPreLaunchCommands(String value) {
-        List<String> parts = new ArrayList<String>();
-        if (value == null) {
-            return parts;
-        }
-
-        String normalized = unwrapCmdWrapper(value);
-        StringBuilder current = new StringBuilder();
-        boolean inQuotes = false;
-        boolean escaped = false;
-
-        for (int i = 0; i < normalized.length(); i++) {
-            char c = normalized.charAt(i);
-
-            if (escaped) {
-                current.append(c);
-                escaped = false;
-                continue;
-            }
-
-            if (c == '\\') {
-                current.append(c);
-                escaped = true;
-                continue;
-            }
-
-            if (c == '"') {
-                inQuotes = !inQuotes;
-                current.append(c);
-                continue;
-            }
-
-            if (!inQuotes) {
-                if (c == ';') {
-                    String part = current.toString().trim();
-                    if (!part.isEmpty()) {
-                        parts.add(part);
-                    }
-                    current.setLength(0);
-                    continue;
-                }
-                if (c == '&' && i + 1 < normalized.length() && normalized.charAt(i + 1) == '&') {
-                    String part = current.toString().trim();
-                    if (!part.isEmpty()) {
-                        parts.add(part);
-                    }
-                    current.setLength(0);
-                    i++; // skip second '&'
-                    continue;
-                }
-            }
-
-            current.append(c);
-        }
-
-        String part = current.toString().trim();
-        if (!part.isEmpty()) {
-            parts.add(part);
-        }
-
-        return parts;
-    }
-
-    /**
-     * Join multiple pre-launch commands into a single command chain.
-     */
-    private static String joinPreLaunchCommands(List<String> parts) {
-        if (parts == null || parts.isEmpty()) {
-            return "";
-        }
-
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < parts.size(); i++) {
-            if (i > 0) {
-                sb.append(" && ");
-            }
-            sb.append(parts.get(i));
-        }
-        return sb.toString();
-    }
-
-    /**
-     * Determine whether a command segment belongs to this project using branding name.
-     */
-    private static boolean isOurPreLaunchSegment(String segment) {
-        if (segment == null || segment.trim().isEmpty()) {
-            return false;
-        }
-
-        String normalizedSegment = normalizeForMatch(segment);
-        String normalizedProject = normalizeForMatch(PROJECT_NAME);
-        if (normalizedProject.isEmpty()) {
-            return false;
-        }
-
-        return normalizedSegment.contains(normalizedProject);
-    }
-
-    /**
-     * Normalize strings for fuzzy command matching.
-     */
-    private static String normalizeForMatch(String value) {
-        if (value == null) {
-            return "";
-        }
-        String lowered = value.toLowerCase();
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < lowered.length(); i++) {
-            char c = lowered.charAt(i);
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-                sb.append(c);
-            }
-        }
-        return sb.toString();
     }
 
     /**
@@ -3108,7 +2856,7 @@ public class Main {
             }
 
             if (!stillRunning.isEmpty()) {
-                return new InstallResult(false, "Please close launcher processes before updating pre-launch command: " + joinPreLaunchCommands(stillRunning));
+                return new InstallResult(false, "Please close launcher processes before updating pre-launch command: " + String.join(", ", stillRunning));
             }
 
             return new InstallResult(true, null);
@@ -3286,345 +3034,6 @@ public class Main {
         } catch (Exception e) {
             return false;
         }
-    }
-
-    /**
-     * Build a styled read-only command box with a clear border.
-     */
-    private static javax.swing.JScrollPane createCommandBox(String text, int rows, java.awt.Color textColor) {
-        javax.swing.JTextArea area = new javax.swing.JTextArea(text != null ? text : "", rows, 64);
-        area.setEditable(false);
-        area.setLineWrap(true);
-        area.setWrapStyleWord(true);
-        area.setFont(new java.awt.Font("Consolas", java.awt.Font.PLAIN, 12));
-        area.setBackground(new java.awt.Color(24, 24, 24));
-        area.setForeground(textColor);
-        area.setCaretPosition(0);
-        area.setMargin(new java.awt.Insets(8, 8, 8, 8));
-        area.setComponentOrientation(java.awt.ComponentOrientation.LEFT_TO_RIGHT);
-        area.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-        javax.swing.JScrollPane scroll = new javax.swing.JScrollPane(area);
-        scroll.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-        scroll.setBorder(javax.swing.BorderFactory.createLineBorder(new java.awt.Color(82, 82, 82)));
-        scroll.setBackground(new java.awt.Color(24, 24, 24));
-        scroll.getViewport().setBackground(new java.awt.Color(24, 24, 24));
-        scroll.setHorizontalScrollBarPolicy(javax.swing.ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-        return scroll;
-    }
-
-    /**
-     * Ask the user how to merge with existing non-EasyInject pre-launch command(s).
-     */
-    private static MergeResult promptForPreLaunchMergeChoice(String existingCommand, String newCommand) {
-        String mergedCommand = unwrapCmdWrapper(existingCommand) + " && " + newCommand;
-
-        try {
-            applyDarkTheme();
-
-            javax.swing.JPanel panel = new javax.swing.JPanel();
-            panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
-            panel.setBorder(javax.swing.BorderFactory.createEmptyBorder(6, 2, 2, 2));
-            panel.setBackground(new java.awt.Color(43, 43, 43));
-
-            javax.swing.JLabel header = new javax.swing.JLabel("Existing Pre-Launch Command Detected");
-            header.setForeground(new java.awt.Color(255, 167, 38));
-            header.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 14));
-            header.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JLabel subtext = new javax.swing.JLabel(
-                "<html><body style='width: 520px; color:#ccc; text-align:left;'>"
-                    + "One or more existing pre-launch commands do not appear to belong to " + PROJECT_NAME + ".<br/>"
-                    + "Review the command options below, then choose to include, replace, or cancel."
-                    + "</body></html>");
-            subtext.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JLabel oldLabel = new javax.swing.JLabel("Original pre-launch command found:");
-            oldLabel.setForeground(new java.awt.Color(180, 180, 180));
-            oldLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane oldArea = createCommandBox(existingCommand, 3, new java.awt.Color(224, 224, 224));
-
-            javax.swing.JLabel newLabel = new javax.swing.JLabel("Proposed merged command (includes existing command):");
-            newLabel.setForeground(new java.awt.Color(180, 180, 180));
-            newLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane newArea = createCommandBox(mergedCommand, 4, new java.awt.Color(129, 212, 250));
-
-            javax.swing.JLabel replaceLabel = new javax.swing.JLabel("New command only (replaces existing command):");
-            replaceLabel.setForeground(new java.awt.Color(180, 180, 180));
-            replaceLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane replaceArea = createCommandBox(newCommand, 3, new java.awt.Color(255, 204, 128));
-
-            panel.add(header);
-            panel.add(javax.swing.Box.createVerticalStrut(8));
-            panel.add(subtext);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(oldLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(oldArea);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(newLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(newArea);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(replaceLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(replaceArea);
-
-            Object[] options = new Object[] {
-                "Include Existing Command",
-                "Replace Existing Command",
-                "Cancel"
-            };
-
-            int choice = javax.swing.JOptionPane.showOptionDialog(
-                null,
-                panel,
-                PROJECT_NAME + " v" + VERSION + " — Pre-Launch Command Conflict",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                options,
-                options[0]
-            );
-
-            if (choice == 0) {
-                return new MergeResult(true, mergedCommand);
-            }
-            if (choice == 1) {
-                return new MergeResult(true, newCommand);
-            }
-            return new MergeResult(false, existingCommand);
-        } catch (Exception e) {
-            // Console fallback
-            System.out.println("=======================================================");
-            System.out.println("Existing pre-launch command(s) detected");
-            System.out.println("=======================================================");
-            System.out.println("Old command:");
-            System.out.println("  " + existingCommand);
-            System.out.println();
-            System.out.println("Merged command (keep existing + add new):");
-            System.out.println("  " + mergedCommand);
-            System.out.println();
-            System.out.println("Replace command:");
-            System.out.println("  " + newCommand);
-            System.out.println();
-            System.out.println("Defaulting to: Keep Existing + Add New");
-            return new MergeResult(true, mergedCommand);
-        }
-    }
-
-    /**
-     * Ask user how Prism should handle existing non-EasyInject commands.
-     */
-    private static int showPrismPreLaunchMergeChoice(String existingCommand, String keepCommand, String replaceCommand) {
-        try {
-            applyDarkTheme();
-
-            javax.swing.JPanel panel = new javax.swing.JPanel();
-            panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
-            panel.setBorder(javax.swing.BorderFactory.createEmptyBorder(6, 2, 2, 2));
-            panel.setBackground(new java.awt.Color(43, 43, 43));
-
-            javax.swing.JLabel header = new javax.swing.JLabel("Existing Pre-Launch Command Detected");
-            header.setForeground(new java.awt.Color(255, 167, 38));
-            header.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 14));
-            header.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JLabel subtext = new javax.swing.JLabel(
-                "<html><body style='width: 560px; color:#ccc; text-align:left;'>"
-                    + "This launcher supports a single pre-launch command. Existing commands can be passed to " + PROJECT_NAME
-                    + " as arguments and executed by the JAR before injection starts."
-                    + "</body></html>");
-            subtext.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JLabel oldLabel = new javax.swing.JLabel("Original pre-launch command found:");
-            oldLabel.setForeground(new java.awt.Color(180, 180, 180));
-            oldLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane oldArea = createCommandBox(existingCommand, 3, new java.awt.Color(224, 224, 224));
-
-            javax.swing.JLabel keepLabel = new javax.swing.JLabel("Proposed merged command (includes existing command):");
-            keepLabel.setForeground(new java.awt.Color(180, 180, 180));
-            keepLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane keepArea = createCommandBox(keepCommand, 4, new java.awt.Color(129, 212, 250));
-
-            javax.swing.JLabel replaceLabel = new javax.swing.JLabel("New command only (replaces existing command):");
-            replaceLabel.setForeground(new java.awt.Color(180, 180, 180));
-            replaceLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-
-            javax.swing.JScrollPane replaceArea = createCommandBox(replaceCommand, 3, new java.awt.Color(255, 204, 128));
-
-            panel.add(header);
-            panel.add(javax.swing.Box.createVerticalStrut(8));
-            panel.add(subtext);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(oldLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(oldArea);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(keepLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(keepArea);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-            panel.add(replaceLabel);
-            panel.add(javax.swing.Box.createVerticalStrut(4));
-            panel.add(replaceArea);
-
-            Object[] options = new Object[] {
-                "Include Existing Command",
-                "Replace Existing Command",
-                "Cancel"
-            };
-
-            return javax.swing.JOptionPane.showOptionDialog(
-                null,
-                panel,
-                PROJECT_NAME + " v" + VERSION + " — Pre-Launch Command Conflict",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                options,
-                options[0]
-            );
-        } catch (Exception e) {
-            // Headless/console fallback: keep existing commands by forwarding.
-            return 0;
-        }
-    }
-
-    /**
-     * Escape forwarded pre-launch command chain for quoted argument-safe transport.
-     */
-    private static String escapeForwardedPreLaunchChain(String chain) {
-        if (chain == null || chain.trim().isEmpty()) {
-            return "";
-        }
-        return chain
-            .replace("\\", "\\\\")
-            .replace("\"", "\\\"");
-    }
-
-    /**
-     * Unescape forwarded pre-launch command chain from quoted argument text.
-     */
-    private static String unescapeForwardedPreLaunchChain(String escaped) {
-        if (escaped == null || escaped.trim().isEmpty()) {
-            return "";
-        }
-
-        StringBuilder out = new StringBuilder();
-        boolean isEscaping = false;
-        for (int i = 0; i < escaped.length(); i++) {
-            char c = escaped.charAt(i);
-            if (isEscaping) {
-                out.append(c);
-                isEscaping = false;
-            } else if (c == '\\') {
-                isEscaping = true;
-            } else {
-                out.append(c);
-            }
-        }
-
-        if (isEscaping) {
-            out.append('\\');
-        }
-
-        return out.toString();
-    }
-
-    /**
-     * Extract forwarded pre-launch chain (if any) from an existing EasyInject command segment.
-     */
-    private static String extractForwardedPreLaunchChainFromSegment(String segment) {
-        if (segment == null || segment.trim().isEmpty()) {
-            return "";
-        }
-
-        String lower = segment.toLowerCase();
-        String argLower = FORWARDED_PRELAUNCH_CHAIN_ARG.toLowerCase();
-        int idx = lower.indexOf(argLower);
-        if (idx >= 0) {
-            String rest = segment.substring(idx + FORWARDED_PRELAUNCH_CHAIN_ARG.length()).trim();
-            
-            // Check for both unescaped quote (") and escaped quote (\")
-            boolean startsWithQuote = rest.startsWith("\"");
-            boolean startsWithEscapedQuote = rest.startsWith("\\\"");
-            int startIdx = startsWithEscapedQuote ? 2 : (startsWithQuote ? 1 : -1);
-            
-            if (startIdx > 0) {
-                StringBuilder value = new StringBuilder();
-                boolean escaping = false;
-                for (int i = startIdx; i < rest.length(); i++) {
-                    char c = rest.charAt(i);
-                    if (escaping) {
-                        value.append(c);
-                        escaping = false;
-                        continue;
-                    }
-                    if (c == '\\') {
-                        escaping = true;
-                        continue;
-                    }
-                    if (c == '"') {
-                        break;
-                    }
-                    value.append(c);
-                }
-                return unescapeForwardedPreLaunchChain(value.toString());
-            }
-
-            int space = rest.indexOf(' ');
-            String value = (space >= 0) ? rest.substring(0, space) : rest;
-            return unescapeForwardedPreLaunchChain(value);
-        }
-
-        return "";
-    }
-
-    /**
-     * Wrap a command chain in cmd /C "...".
-     */
-    private static String wrapInCmdC(String commandBody) {
-        String body = commandBody != null ? unwrapCmdWrapper(commandBody).trim() : "";
-        if (body.isEmpty()) {
-            return "";
-        }
-        return "cmd /C \"" + body + "\"";
-    }
-
-    /**
-     * Remove cmd /C wrapper if present and return inner command chain.
-     */
-    private static String unwrapCmdWrapper(String command) {
-        if (command == null) {
-            return "";
-        }
-
-        String trimmed = command.trim();
-        String lower = trimmed.toLowerCase();
-
-        int prefixLength = -1;
-        if (lower.startsWith("cmd.exe /c")) {
-            prefixLength = "cmd.exe /c".length();
-        } else if (lower.startsWith("cmd /c")) {
-            prefixLength = "cmd /c".length();
-        }
-
-        if (prefixLength < 0) {
-            return trimmed;
-        }
-
-        String rest = trimmed.substring(prefixLength).trim();
-        if (rest.length() >= 2 && rest.startsWith("\"") && rest.endsWith("\"")) {
-            return rest.substring(1, rest.length() - 1);
-        }
-
-        return rest;
     }
 
     /**
@@ -4294,13 +3703,13 @@ public class Main {
     /**
      * Launcher Mode: Spawn a hidden watcher process and exit immediately.
      */
-    private static int runLauncherMode(String[] args) {
+    private static int runLauncherMode() {
         // Start each run with a clean log file (watcher will append within this run).
         resetLogFilesForStartup();
 
         System.out.println("[" + PROJECT_NAME + "] Starting launcher mode");
 
-        if (!runForwardedPreLaunchChain(args)) {
+        if (!runInstancePrelaunchTxtChain()) {
             return 1;
         }
 
@@ -4419,51 +3828,6 @@ public class Main {
             System.out.println("" + PROJECT_NAME + " updated itself.");
             System.out.println("Start the instance again in your launcher.");
             System.out.println();
-        }
-    }
-
-    /**
-     * Execute pre-existing pre-launch command(s) forwarded as encoded args.
-     */
-    private static boolean runForwardedPreLaunchChain(String[] args) {
-        // Run any previously configured prelaunch commands (forwarded from Prism/MultiMC chain)
-        // and also execute user-provided per-instance commands from prelaunch.txt.
-
-        String escapedChain = getArgumentValue(args, FORWARDED_PRELAUNCH_CHAIN_ARG);
-        if (escapedChain == null || escapedChain.trim().isEmpty()) {
-            // Still allow prelaunch.txt even if no forwarded chain exists.
-            return runInstancePrelaunchTxtChain();
-        }
-
-        String chain = unescapeForwardedPreLaunchChain(escapedChain);
-
-        if (chain.isEmpty()) {
-            System.err.println("[" + PROJECT_NAME + "] Invalid forwarded pre-launch command payload.");
-            return false;
-        }
-
-        System.out.println("[" + PROJECT_NAME + "] Executing forwarded pre-launch command(s)...");
-        try {
-            ProcessBuilder pb = new ProcessBuilder("cmd", "/C", chain);
-            pb.directory(new File(System.getProperty("user.dir")));
-            pb.inheritIO();
-
-            Process process = pb.start();
-            int exitCode = process.waitFor();
-            if (exitCode != 0) {
-                System.err.println("[" + PROJECT_NAME + "] Forwarded pre-launch command(s) failed with exit code: " + exitCode);
-                return false;
-            }
-
-            // After forwarded prelaunch steps succeed, run user-defined steps.
-            return runInstancePrelaunchTxtChain();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            System.err.println("[" + PROJECT_NAME + "] Forwarded pre-launch execution interrupted.");
-            return false;
-        } catch (Exception e) {
-            System.err.println("[" + PROJECT_NAME + "] Failed to execute forwarded pre-launch command(s): " + e.getMessage());
-            return false;
         }
     }
 

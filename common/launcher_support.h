@@ -1,10 +1,55 @@
 #pragma once
 #include "instance_json.h"
-#include "prelaunch.h"
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 namespace LauncherSupport {
+inline std::string lower(std::string s) {
+    for (auto &c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+// Tokenize the quoting used by Windows process arguments without treating
+// backslashes in filesystem paths as generic escape characters.
+inline std::vector<std::string> arguments(const std::string &command) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < command.size()) {
+        while (i < command.size() && (command[i] == ' ' || command[i] == '\t'))
+            ++i;
+        if (i == command.size())
+            break;
+        std::string arg;
+        bool quoted = false;
+        while (i < command.size()) {
+            if (!quoted && (command[i] == ' ' || command[i] == '\t'))
+                break;
+            size_t slashes = 0;
+            while (i < command.size() && command[i] == '\\') {
+                ++slashes;
+                ++i;
+            }
+            if (i < command.size() && command[i] == '"') {
+                arg.append(slashes / 2, '\\');
+                if (slashes % 2)
+                    arg += '"';
+                else
+                    quoted = !quoted;
+                ++i;
+            } else {
+                arg.append(slashes, '\\');
+                if (i < command.size())
+                    arg += command[i++];
+            }
+        }
+        out.push_back(arg);
+    }
+    return out;
+}
 inline bool isMcsr(const std::filesystem::path &instance) {
     std::ifstream file(instance / L"instance.json", std::ios::binary);
     if (!file)
@@ -18,7 +63,7 @@ inline bool isMcsr(const std::filesystem::path &instance) {
     }
 }
 inline bool isAtLauncher(const std::string &command) {
-    auto args = Prelaunch::arguments(Prelaunch::lower(command));
+    auto args = arguments(lower(command));
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "com.atlauncher.app")
             return true;
@@ -32,7 +77,7 @@ inline bool isAtLauncher(const std::string &command) {
     return false;
 }
 inline bool isMinecraft(const std::string &command) {
-    auto args = Prelaunch::arguments(Prelaunch::lower(command));
+    auto args = arguments(lower(command));
     for (const auto *entry :
          {"org.prismlauncher.entrypoint", "org.multimc.entrypoint", "mojangtricksinteldriversforperformance",
           "net.minecraft.client.main.main", "net.fabricmc.loader.impl.launch.knot.knotclient",

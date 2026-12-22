@@ -30,18 +30,19 @@ fail with a bounded timeout if the modal message loop hangs.
 
 The launcher parity suite uses real SQLite databases, including both Modrinth
 schemas, JSONB overrides, WAL mode, custom and Unicode paths, a held writer lock,
-missing profiles, malformed overrides, and foreign hooks. It verifies rollback
+missing profiles, malformed overrides, and overwriting existing hooks. It verifies rollback
 and preservation of unrelated settings during install, reinstall, and uninstall.
 
 The three native frontend suites compile the actual compatibility, reduced, and
-lite installer code. They exercise keep/replace/cancel and Modrinth install/uninstall
-dialogs on private desktops, and start real child processes to verify quoting,
-launcher-variable forwarding, command order, and failure handling. These local
+lite installer code. They exercise overwriting an existing command, reinstalling,
+and the Modrinth install/uninstall dialogs on private desktops, and start real child
+processes to verify `prelaunch.txt` quoting, command order, failure handling, and
+that the removed `--run-prelaunch-chain` flags are ignored. These local
 tests do not claim to replace a live launcher/game test on ARM64.
 
 After packaging, run `verify-packaging.ps1` against the compatibility and reduced
 JARs/EXEs. Installer GUI validation should also use a backed-up instance: install,
-reinstall, cancel replacement of an existing external command, uninstall, and
+reinstall, overwrite an existing external command, uninstall, and
 launch through Prism. Verify fresh watcher, injector, Minecraft, and native
 payload logs separately; an installer success dialog or successful DLL injection
 alone does not establish that the payload initialized or rendered correctly.

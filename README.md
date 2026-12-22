@@ -19,21 +19,27 @@ launcher workflows without requiring Java to run the installer:
 
 | Launcher | Native setup behavior |
 | --- | --- |
-| Prism / MultiMC | Install and repair the command in `[General]`; keep, replace, or cancel an existing command; restart the launcher after setup |
-| ATLauncher | Wait for the launcher to close, update only its launcher JSON settings, and preserve existing commands when requested |
-| Modrinth | Detect default/custom profile directories, update legacy or current SQLite/JSONB hooks, preserve unrelated overrides, and uninstall the hook |
+| Prism / MultiMC | Install and repair the command in `[General]`, overwriting any existing command; restart the launcher after setup |
+| ATLauncher | Wait for the launcher to close, update only its launcher JSON settings, and overwrite any existing command |
+| Modrinth | Detect default/custom profile directories, update legacy or current SQLite/JSONB hooks, overwrite any existing pre-launch hook, preserve unrelated overrides, and uninstall the hook |
 | MCSR Launcher | Detect managed instances before copying files and direct the user to the launcher's built-in ToolScreen option |
 
 Modrinth database access uses the vendored, statically linked SQLite library.
-It does not require a SQLite executable, DLL, or JVM. An existing hook belonging
-to another tool is left intact and must be removed in Modrinth before installation.
+It does not require a SQLite executable, DLL, or JVM.
 
-Native forwarding preserves existing commands across reinstall, runs them before
-`prelaunch.txt`, and stops launch on a command failure. New forwarding uses an
-encoded argument plus explicit launcher-variable arguments to avoid nested
-command quoting; legacy JAR forwarding remains readable. The legacy lite native
-frontend shares these launcher features and now also offers uninstall. Its
-existing omission of automatic Defender configuration remains intentional.
+## Running your own commands before launch
+
+Installing overwrites the launcher's pre-launch command. To run your own commands,
+add them to `prelaunch.txt` in the instance folder, one per line. The installer
+creates an empty file if there isn't one. Both the JAR and the EXE run the lines in
+order from the instance folder before checking for updates and starting the watcher,
+skip blank lines and lines starting with `#`, `;`, or `//`, and stop the launch if a
+command fails. No launch argument can add commands.
+
+The legacy lite native frontend shares these launcher features and also offers
+uninstall. Its omission of automatic Defender configuration is intentional.
+
+## Native watcher
 
 The native watcher recognizes vanilla, Fabric, Quilt, Forge, Prism and MultiMC
 entry points and still verifies the target instance directory and leaf JVM before
@@ -75,7 +81,7 @@ For brand `Toolscreen` and version `1.5.0`, a full build produces:
 
 The compatibility filenames, Maven package behavior, `EasyInjectExe` target, stable installed names (`<brand>.jar` and `<brand>.exe`), configuration locations, file formats, and runtime policy are unchanged.
 
-The reduced-heuristics artifacts are complete installers, not downloaders. They retain DLL/support-resource extraction; the `VirtualAllocEx` → `WriteProcessMemory` → `CreateRemoteThread` → `LoadLibraryW` injection sequence; Prism, MultiMC, ATLauncher, MCSRLauncher, and Modrinth integration; prelaunch chaining; watcher startup; updates; prompts and exit semantics; and uninstall. The difference is a compile-time security policy:
+The reduced-heuristics artifacts are complete installers, not downloaders. They retain DLL/support-resource extraction; the `VirtualAllocEx` → `WriteProcessMemory` → `CreateRemoteThread` → `LoadLibraryW` injection sequence; Prism, MultiMC, ATLauncher, MCSRLauncher, and Modrinth integration; `prelaunch.txt` commands; watcher startup; updates; prompts and exit semantics; and uninstall. The difference is a compile-time security policy:
 
 - Injection requests only `PROCESS_CREATE_THREAD`, `PROCESS_QUERY_INFORMATION`, `PROCESS_VM_OPERATION`, `PROCESS_VM_WRITE`, and `PROCESS_VM_READ`.
 - Only the exact persistent `<config>/<brand>/dlls` directory can be proposed for a Defender exclusion. The installer JAR/EXE is never excluded.

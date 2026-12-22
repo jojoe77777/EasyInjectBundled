@@ -1,4 +1,4 @@
-// Exercise the real native frontends and Windows process argument transport.
+// Exercise the real native frontends and prelaunch.txt execution.
 #define wmain installerEntryForTest
 #define wWinMain installerWindowsEntryForTest
 #if defined(TEST_LITE_INSTALLER)
@@ -59,8 +59,8 @@ template <class F> static void withClicks(HDESK desktop, const std::vector<std::
 int main() {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (hasArg(argc, argv, L"--chain-test")) {
-        bool result = runForwardedPreLaunchChain(argc, argv);
+    if (hasArg(argc, argv, L"--prelaunch-txt-test")) {
+        bool result = runInstancePrelaunchTxt();
         LocalFree(argv);
         return result ? 0 : 1;
     }
@@ -81,70 +81,53 @@ int main() {
         g_projectName = "Toolscreen";
         g_version = "test";
         fs::create_directories(root);
-        auto child = root / L"chain runner.exe";
+        auto child = root / L"prelaunch runner.exe";
         fs::copy_file(getExePath(), child);
-        auto run = [&](const std::string &chain) {
-            auto result = ProcessCapture::run(L"\"" + child.wstring() + L"\" --chain-test --run-prelaunch-chain-hex " +
-                                                  toWide(Prelaunch::hex(chain)),
-                                              10000);
+        auto run = [&](const std::wstring &extraArguments = L"") {
+            auto result =
+                ProcessCapture::run(L"\"" + child.wstring() + L"\" --prelaunch-txt-test" + extraArguments, 10000);
             if (result.exitCode)
                 std::cerr << result.output;
             return result.exitCode;
         };
-        // A quoted script path plus arguments, real shell redirection and instance cwd.
+        auto first = root / L"first marker.txt", second = root / L"second marker.txt";
+        require(run() == 0, "missing prelaunch.txt is not an error");
+        // A quoted script path plus arguments, real shell redirection, line order and instance cwd.
         ConfigFile::write(root / L"helper script.cmd", "@echo off\r\necho %1>\"first marker.txt\"\r\n");
-        ConfigFile::write(root / L"prelaunch.txt", "# comment\r\n; comment\r\n// comment\r\nif not exist \"first "
-                                                   "marker.txt\" exit /b 7\r\necho second>\"second marker.txt\"\r\n");
-        require(run("\"" + (root / L"helper script.cmd").u8string() + "\" \"a & b\"") == 0,
-                "quoted script through native forwarding");
-        require(contents(root / L"first marker.txt").find("a & b") != std::string::npos &&
-                    fs::exists(root / L"second marker.txt"),
-                "forwarded chain runs before prelaunch.txt");
-        auto variableChain =
-            Prelaunch::merge("\"$INST_DIR/helper script.cmd\" \"from variable\"", "test --prelaunch", "Toolscreen")
-                .keep;
-        auto flag = variableChain.find(" --run-prelaunch-chain-hex");
-        auto transported = variableChain.substr(flag);
-        auto placeholder = transported.find("$INST_DIR");
-        transported.replace(placeholder, 9, root.u8string());
-        require(
-            ProcessCapture::run(L"\"" + child.wstring() + L"\" --chain-test" + toWide(transported), 10000).exitCode ==
-                0,
-            "launcher-expanded path reaches encoded chain");
-        require(contents(root / L"first marker.txt").find("from variable") != std::string::npos,
-                "expanded path executed");
-        fs::remove(root / L"second marker.txt");
-        require(run("exit /b 7") == 1 && !fs::exists(root / L"second marker.txt"),
-                "failed forwarded command aborts text chain");
-        require(
-            ProcessCapture::run(L"\"" + child.wstring() + L"\" --chain-test --run-prelaunch-chain-hex invalid", 10000)
-                    .exitCode == 1,
-            "invalid transport fails");
+        ConfigFile::write(root / L"prelaunch.txt",
+                          "# comment\r\n; comment\r\n// comment\r\n\r\n\"" +
+                              (root / L"helper script.cmd").u8string() + "\" \"a & b\"\r\n"
+                          "if not exist \"first marker.txt\" exit /b 7\r\necho second>\"second marker.txt\"\r\n");
+        require(run() == 0, "prelaunch.txt succeeds");
+        require(contents(first).find("a & b") != std::string::npos && fs::exists(second),
+                "prelaunch.txt runs every line in order");
+        // Commands passed by the removed flags must never run. Hex is: echo unwanted>never.txt
+        const std::wstring removedFlags[] = {
+            L" --run-prelaunch-chain \"echo unwanted>never.txt\"",
+            L" --run-prelaunch-chain-hex 6563686f20756e77616e7465643e6e657665722e747874"};
+        for (const auto &flag : removedFlags) {
+            fs::remove(second);
+            require(run(flag) == 0 && fs::exists(second) && !fs::exists(root / L"never.txt"),
+                    "removed flags are ignored and prelaunch.txt still runs");
+        }
         ConfigFile::write(root / L"prelaunch.txt", "exit /b 9\r\necho unwanted>never.txt\r\n");
-        require(run("echo harmless>\"first marker.txt\"") == 1 && !fs::exists(root / L"never.txt"),
-                "text-chain failure stops later commands");
+        require(run() == 1 && !fs::exists(root / L"never.txt"), "a failed line stops later lines");
         auto cfg = root / L"instance.cfg";
         const std::string originalConfig = "[General]\r\nPreLaunchCommand=echo existing\r\n[UI]\r\nsentinel=yes\r\n";
         auto command = InstanceConfig::buildPreLaunchCommand("Toolscreen.exe");
         ConfigFile::write(cfg, originalConfig);
-        withClicks(desktop, {L"Cancel"}, [&] {
-            require(!InstanceConfig::installPreLaunchCommandCfg(cfg, command).success, "cancel status");
-        });
-        require(contents(cfg) == originalConfig, "cancel leaves original bytes");
-        withClicks(desktop, {L"Keep Existing"}, [&] {
-            require(InstanceConfig::installPreLaunchCommandCfg(cfg, command).success, "keep installation");
-        });
+        require(InstanceConfig::installPreLaunchCommandCfg(cfg, command).success, "install over an existing command");
         auto installed = contents(cfg);
-        require(installed.find("--run-prelaunch-chain-hex") != installed.npos &&
-                    installed.find("sentinel=yes") != installed.npos,
-                "installed forwarder and UI settings");
+        require(installed == "[General]\r\nPreLaunchCommand=" + command +
+                                 "\r\nOverrideCommands=true\r\n[UI]\r\nsentinel=yes\r\n",
+                "existing command overwritten without a prompt, UI settings kept");
+        ConfigFile::write(cfg, "[General]\r\nPreLaunchCommand=" + command +
+                                   " --run-prelaunch-chain-hex 6563686f\r\nOverrideCommands=true\r\n[UI]\r\n"
+                                   "sentinel=yes\r\n");
+        require(InstanceConfig::installPreLaunchCommandCfg(cfg, command).success && contents(cfg) == installed,
+                "reinstall removes a previously forwarded command");
         require(InstanceConfig::installPreLaunchCommandCfg(cfg, command).success && contents(cfg) == installed,
                 "actual reinstall idempotence");
-        ConfigFile::write(cfg, originalConfig);
-        withClicks(desktop, {L"Replace Command"}, [&] {
-            require(InstanceConfig::installPreLaunchCommandCfg(cfg, command).success, "replace installation");
-        });
-        require(contents(cfg).find("--run-prelaunch-chain") == std::string::npos, "replace removes old command");
         // Actual Modrinth install and uninstall flow, including success/confirmation dialogs.
         auto instance = root / "profiles" / "game";
         fs::create_directories(instance);
@@ -152,7 +135,7 @@ int main() {
         require(sqlite3_open((root / "app.db").u8string().c_str(), &db) == SQLITE_OK, "fixture database");
         require(sqlite3_exec(db,
                              "CREATE TABLE profiles(path TEXT PRIMARY KEY,override_hook_pre_launch TEXT); INSERT INTO "
-                             "profiles VALUES('game',NULL);",
+                             "profiles VALUES('game','echo existing');",
                              nullptr, nullptr, nullptr) == SQLITE_OK,
                 "fixture schema");
         sqlite3_close(db);
@@ -174,7 +157,7 @@ int main() {
             require(q.row() && q.text(0) == "1", "uninstall clears hook");
         }
         fs::remove_all(root);
-        std::cout << "PASS: native forwarding processes, failure ordering, keep/replace/cancel/reinstall UI, Modrinth "
+        std::cout << "PASS: prelaunch.txt processes, failure ordering, command overwrite/reinstall, Modrinth "
                      "install/uninstall UI\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL: " << e.what() << "; fixtures at " << root.u8string() << '\n';

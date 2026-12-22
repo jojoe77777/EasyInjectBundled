@@ -210,7 +210,7 @@ foreach ($forbidden in @('PROCESS_ALL_ACCESS', 'New-ItemProperty', 'Set-ItemProp
 foreach ($required in @('Add-MpPreference', 'VirtualAllocEx', 'WriteProcessMemory', 'CreateRemoteThread', 'LoadLibraryW')) {
     if (-not $classText.Contains($required)) { throw "Reduced EasyInject classes are missing required behavior marker: $required" }
 }
-foreach ($compatibilityMarker in @('PreLaunchCommand', '--run-prelaunch-chain', '--watcher', 'Uninstall', 'app.db',
+foreach ($compatibilityMarker in @('PreLaunchCommand', 'prelaunch.txt', '--watcher', 'Uninstall', 'app.db',
         'prismlauncher.exe', 'multimc.exe', 'ATLauncher')) {
     if (-not $classText.Contains($compatibilityMarker)) { throw "Reduced JAR is missing compatibility marker: $compatibilityMarker" }
 }

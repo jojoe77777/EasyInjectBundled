@@ -2,7 +2,6 @@
 #include "../third_party/nlohmann/json.hpp"
 #include "../third_party/sqlite/sqlite3.h"
 #include <filesystem>
-#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -106,20 +105,20 @@ inline std::optional<Profile> detect(const fs::path &directory, const std::vecto
     return {};
 }
 
+// Overwrites any existing pre-launch hook, or clears it when command is empty.
 // Read-modify-write under one writer transaction so another app cannot lose
 // unrelated launch overrides between our SELECT and UPDATE. WAL remains intact.
-inline void update(const Profile &profile, const std::optional<std::string> &command,
-                   const std::function<bool(const std::string &)> &isOurs) {
+inline void update(const Profile &profile, const std::optional<std::string> &command) {
     Database db(profile.database, true);
     db.exec("BEGIN IMMEDIATE");
     try {
         bool current = currentSchema(db);
-        std::string id, existing;
+        std::string id;
         Json overrides = Json::object();
         {
             Statement query(db, current ? "SELECT i.id, json(o.overrides) FROM instances i LEFT JOIN "
                                           "instance_launch_overrides o ON o.instance_id=i.id WHERE i.path=?"
-                                        : "SELECT path, override_hook_pre_launch FROM profiles WHERE path=?");
+                                        : "SELECT path FROM profiles WHERE path=?");
             query.bind(1, profile.path);
             if (!query.row())
                 throw std::runtime_error("Modrinth instance was not found in its database");
@@ -130,19 +129,10 @@ inline void update(const Profile &profile, const std::optional<std::string> &com
                     overrides = Json::parse(text);
                 if (!overrides.is_object())
                     throw std::runtime_error("Invalid Modrinth launch overrides");
-                if (overrides.contains("hooks")) {
-                    const auto &hooks = overrides["hooks"];
-                    if (!hooks.is_object())
-                        throw std::runtime_error("Invalid Modrinth hooks");
-                    if (hooks.contains("pre_launch") && !hooks["pre_launch"].is_null())
-                        existing = hooks["pre_launch"].get<std::string>();
-                }
-            } else
-                existing = query.text(1);
+                if (overrides.contains("hooks") && !overrides["hooks"].is_object())
+                    throw std::runtime_error("Invalid Modrinth hooks");
+            }
         }
-        if (!existing.empty() && !isOurs(existing))
-            throw std::runtime_error("This Modrinth instance has another pre-launch hook. Remove it in the instance "
-                                     "options before changing this integration.");
         if (current) {
             if (command) {
                 if (!overrides.contains("hooks"))

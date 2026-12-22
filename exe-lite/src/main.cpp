@@ -3,7 +3,7 @@
  *
  * Full port of the Java DLL injector to a standalone Windows EXE.
  * All functionality is preserved:
- *   - Launcher Mode (--prelaunch): spawn watcher, run forwarded pre-launch chains / prelaunch.txt, self-update
+ *   - Launcher Mode (--prelaunch): run prelaunch.txt, self-update, spawn watcher
  *   - Watcher Mode (--watcher): poll for Minecraft Java process, wait for window, inject DLLs
  *   - Info Mode (--info): list bundled DLLs with SHA-512 hashes
  *   - Install Mode (double-click): detect instance.cfg / instance.json, install PreLaunchCommand
@@ -48,7 +48,6 @@
 
 #include "../../common/instance_cfg.h"
 #include "../../common/modrinth.h"
-#include "../../common/prelaunch.h"
 #include "../../common/launcher_support.h"
 #include "../../common/instance_json.h"
 #include "../../common/config_file.h"
@@ -75,7 +74,6 @@ extern "C" NTSTATUS NTAPI NtQueryInformationProcess(
 static const wchar_t* WATCHER_ARG        = L"--watcher";
 static const wchar_t* INFO_ARG           = L"--info";
 static const wchar_t* PRELAUNCH_ARG      = L"--prelaunch";
-static const wchar_t* FORWARDED_PRELAUNCH_CHAIN_ARG = L"--run-prelaunch-chain";
 static const wchar_t* LOG_FILE_NAME     = L"injector.log";
 static const int BRANDING_RESOURCE_ID = 101;
 static const int DLL_INDEX_RESOURCE_ID = 102;
@@ -1212,12 +1210,6 @@ static bool hasArg(int argc, wchar_t* argv[], const wchar_t* arg) {
     for (int i = 1; i < argc; i++)
         if (_wcsicmp(argv[i], arg) == 0) return true;
     return false;
-}
-
-static std::wstring getArgValue(int argc, wchar_t* argv[], const wchar_t* arg) {
-    for (int i = 1; i < argc - 1; i++)
-        if (_wcsicmp(argv[i], arg) == 0) return argv[i + 1];
-    return {};
 }
 
 // ============================================================================
@@ -2423,19 +2415,6 @@ static std::string buildPreLaunchCommand(const std::string& exeRelativePath, boo
 }
 
 
-static bool resolveCommand(const std::string& existing, const std::string& command, std::string& resolved) {
-    auto plan = Prelaunch::merge(existing, command, g_projectName);
-    resolved = plan.keep;
-    if (!plan.needsChoice) return true;
-    int choice = Ui::showDialog(toWide(g_projectName + " — Existing Pre-Launch Command"),
-        toWide("This instance already has a pre-launch command:\n\n" + existing
-            + "\n\nKeep it and run it before the watcher, or replace it?"),
-        Ui::DialogTone::Warning, {{IDYES, L"Keep Existing", true}, {IDNO, L"Replace Command"}, {IDCANCEL, L"Cancel"}},
-        IDCANCEL, true, L"Existing Pre-Launch Command", 760);
-    if (choice == IDNO) resolved = plan.replace;
-    return choice == IDYES || choice == IDNO;
-}
-
 static bool ensureAtLauncherClosed() {
     for (;;) {
         bool running = !ProcessUtils::findProcessesByImageNames({L"ATLauncher.exe"}).empty();
@@ -2448,6 +2427,7 @@ static bool ensureAtLauncherClosed() {
     }
 }
 
+// Overwrites any existing pre-launch command; users run their own commands from prelaunch.txt.
 static InstallResult installPreLaunchCommandCfg(const fs::path& cfgFile, const std::string& command) {
     std::ifstream fin(cfgFile);
     if (!fin.is_open()) return {false, "Cannot read " + cfgFile.u8string()};
@@ -2462,12 +2442,7 @@ static InstallResult installPreLaunchCommandCfg(const fs::path& cfgFile, const s
     fin.close();
 
     try {
-        std::string resolved;
-        if (!resolveCommand(Prelaunch::decodeIni(InstanceCfg::preLaunchCommand(lines)), Prelaunch::decodeIni(command), resolved))
-            return {false, "Installation cancelled; existing command preserved."};
-        const auto updated = InstanceCfg::update(lines, Prelaunch::encodeIni(resolved));
-
-        ConfigFile::writeLines(cfgFile, updated);
+        ConfigFile::writeLines(cfgFile, InstanceCfg::update(lines, command));
         return {true, ""};
     } catch (const std::exception& e) {
         return {false, e.what()};
@@ -2483,11 +2458,7 @@ static InstallResult installPreLaunchCommandJson(const fs::path& jsonFile, const
         std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
         if (fin.bad()) return {false, "Cannot read " + jsonFile.u8string()};
         fin.close();
-        auto root = InstanceJson::parse(text);
-        const auto existing = InstanceJson::preLaunchCommand(root);
-        std::string resolved;
-        if (!resolveCommand(existing, command, resolved)) return {false, "Installation cancelled; existing command preserved."};
-        ConfigFile::write(jsonFile, InstanceJson::update(root, resolved));
+        ConfigFile::write(jsonFile, InstanceJson::update(InstanceJson::parse(text), command));
         return {true, ""};
     } catch (const std::exception& e) {
         return {false, e.what()};
@@ -2548,7 +2519,7 @@ static void ensurePrelaunchTxtExists(const fs::path& instanceDir) {
 } // namespace InstanceConfig
 
 // ============================================================================
-// Prelaunch chain execution
+// prelaunch.txt execution
 // ============================================================================
 static fs::path resolveInstanceRootDir() {
     fs::path exeDir = getExeDir();
@@ -2593,34 +2564,6 @@ static bool runInstancePrelaunchTxt() {
         }
     }
     return true;
-}
-
-static bool runForwardedPreLaunchChain(int argc, wchar_t* argv[]) {
-    std::wstring chain;
-    try {
-        if (hasArg(argc, argv, L"--run-prelaunch-chain-hex")) {
-            auto encoded = Prelaunch::unhex(toUtf8(getArgValue(argc, argv, L"--run-prelaunch-chain-hex")));
-            chain = toWide(Prelaunch::expandTokens(encoded, [&](const std::string& name, const std::string& flag) {
-                auto option = toWide(flag);
-                if (hasArg(argc, argv, option.c_str())) return toUtf8(getArgValue(argc, argv, option.c_str()));
-                throw std::runtime_error("Missing launcher value for $" + name);
-            }));
-        } else {
-            auto escaped = getArgValue(argc, argv, FORWARDED_PRELAUNCH_CHAIN_ARG);
-            if (escaped.empty()) return runInstancePrelaunchTxt();
-            chain = toWide(Prelaunch::forwarded("--run-prelaunch-chain \"" + toUtf8(escaped) + "\""));
-        }
-    } catch (const std::exception& e) { std::cerr << e.what() << std::endl; return false; }
-    if (chain.empty()) return false;
-    std::wstring cmd = L"cmd.exe /D /S /C \"" + chain + L"\"";
-    STARTUPINFOW si{}; si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    auto wd = resolveInstanceRootDir();
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, wd.c_str(), &si, &pi)) return false;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-    return code == 0 && runInstancePrelaunchTxt();
 }
 
 // ============================================================================
@@ -2847,7 +2790,7 @@ static int runWatcherMode() {
 /**
  * Launcher mode: run pre-launch commands, check for updates, spawn watcher.
  */
-static int runLauncherMode(int argc, wchar_t* argv[]) {
+static int runLauncherMode() {
     fs::path workingDir = fs::current_path();
     fs::path logDir = workingDir.parent_path().empty() ? workingDir : workingDir.parent_path();
 
@@ -2857,8 +2800,7 @@ static int runLauncherMode(int argc, wchar_t* argv[]) {
 
     std::cout << "[" << g_projectName << "] Starting launcher mode" << std::endl;
 
-    // Run forwarded pre-launch chain
-    if (!runForwardedPreLaunchChain(argc, argv)) return 1;
+    if (!runInstancePrelaunchTxt()) return 1;
 
     // Check for updates
     try {
@@ -3084,7 +3026,7 @@ int wmain(int argc, wchar_t* argv[]) {
     bool hasInstId = (instIdLen > 0);
 
     if (hasArg(argc, argv, PRELAUNCH_ARG) || hasInstId) {
-        return runLauncherMode(argc, argv);
+        return runLauncherMode();
     }
 
     // Double-click / install mode
