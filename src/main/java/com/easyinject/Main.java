@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.sun.jna.platform.win32.Kernel32;
 import com.sun.jna.platform.win32.Shell32;
+import com.sun.jna.platform.win32.Shell32Util;
 import com.sun.jna.platform.win32.ShellAPI;
 import com.sun.jna.platform.win32.WinBase;
 import com.sun.jna.platform.win32.WinDef;
@@ -14,19 +15,19 @@ import com.sun.jna.ptr.IntByReference;
 import java.io.ByteArrayOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.net.URISyntaxException;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Enumeration;
@@ -38,8 +39,11 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -68,6 +72,7 @@ public class Main {
     private static String VERSION = "1.0";
     
     private static final String WATCHER_ARG = "--watcher";
+    private static final String LAUNCHER_ARG = "--launcher";
     private static final String INFO_ARG = "--info";
     private static final String PRELAUNCH_ARG = "--prelaunch";
     private static final String DEFENDER_ELEVATED_ENSURE_ARG = "--defender-elevated-ensure";
@@ -81,6 +86,8 @@ public class Main {
     private static final String LOG_FILE = "injector.log";
     private static final int POLL_INTERVAL_MS = 100;
     private static final int TIMEOUT_SECONDS = 120;
+    // Prism and MultiMC run the pre-launch command before they download the game's files.
+    private static final int LAUNCHER_TIMEOUT_SECONDS = 30 * 60;
 
     static String payloadArchitectureFor(String architecture) {
         String arch = architecture == null ? "" : architecture.toLowerCase(java.util.Locale.ROOT);
@@ -109,7 +116,7 @@ public class Main {
     
     private static PrintWriter logWriter = null;
     private static SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS");
-    private static final List<String> savedLauncherPathsForRestart = new ArrayList<String>();
+    private static final List<List<String>> savedLauncherCommandsForRestart = new ArrayList<List<String>>();
 
     static {
         // Load branding from embedded properties file
@@ -183,7 +190,7 @@ public class Main {
         if (hasArgument(args, INFO_ARG)) {
             System.exit(runInfoMode());
         } else if (hasArgument(args, WATCHER_ARG)) {
-            System.exit(runWatcherMode());
+            System.exit(runWatcherMode(ProcessUtils.ProcessIdentity.parse(getArgumentValue(args, LAUNCHER_ARG))));
         } else {
             // Check if running from pre-launch (has --prelaunch flag or INST_ID env var) or double-clicked
             String instId = System.getenv("INST_ID");
@@ -205,74 +212,64 @@ public class Main {
             return 1;
         }
 
-        // If the user double-clicks the JAR, start with a clean log for easier troubleshooting.
-        resetLogFilesForStartup();
-
         // Get the actual JAR file and its directory. We must be able to create a stable jar copy.
-        String jarFilename = getStableSelfJarFileName();
-        File jarDir = null;
-        File stableJarForLauncher = null;
+        File jarFile = null;
         try {
-            String jarPath = getJarPath();
-            File jarFile = new File(jarPath);
-            if (jarFile.isFile()) {
-                jarDir = jarFile.getParentFile();
-
-                // For launcher integration, always install/run via a stable filename:
-                // <brand>.jar in the same folder as the current jar.
-                // This keeps the MultiMC/Prism PreLaunchCommand stable across updates.
-                File stableJar = new File(jarDir, getStableSelfJarFileName());
-                if (!stableJar.getAbsolutePath().equalsIgnoreCase(jarFile.getAbsolutePath())) {
-                    try {
-                        Files.copy(jarFile.toPath(), stableJar.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                        jarFilename = stableJar.getName();
-                        stableJarForLauncher = stableJar;
-                    } catch (Throwable copyErr) {
-                        // If we can't create the stable jar, don't install a broken prelaunch command.
-                        showErrorDialog(
-                            "Failed to create/replace " + stableJar.getName() + " next to the current JAR.\n\n" +
-                            "This usually means the file is currently in use (busy/locked) or blocked by antivirus.\n\n" +
-                            "Close MultiMC/Prism/any process using it and try again.\n\n" +
-                            "Reason: " + (copyErr.getMessage() != null ? copyErr.getMessage() : copyErr.toString())
-                        );
-                        return 1;
-                    }
-                } else {
-                    jarFilename = jarFile.getName();
-                    stableJarForLauncher = jarFile;
-                }
+            File file = new File(getJarPath());
+            if (file.isFile()) {
+                jarFile = file;
             }
         } catch (Exception e) {
-            // Use default name if we can't get the path
+            // Reported below
         }
-
-        if (jarDir == null || stableJarForLauncher == null) {
+        File jarDir = jarFile != null ? jarFile.getParentFile() : null;
+        if (jarDir == null) {
             showErrorDialog("Could not resolve the current JAR path to create " + getStableSelfJarFileName() + ".\n\n" +
                 "Please run this from a JAR file (not from an IDE/classpath) and try again.");
             return 1;
         }
 
-        // Prepare persistent DLL directory + Defender exclusion (may trigger UAC)
-        // This must be based on the stable launcher jar (e.g. Toolscreen.jar).
-        prepareDllFolderAndDefenderExclusionForInstall(stableJarForLauncher);
-        
-        // Determine if JAR is in a minecraft/.minecraft subfolder
-        String subfolderPrefix = "";
-        File instanceDir = jarDir;
+        // For launcher integration, always install/run via a stable filename:
+        // <brand>.jar in the same folder as the current jar.
+        // This keeps the MultiMC/Prism PreLaunchCommand stable across updates.
+        File stableJar = new File(jarDir, getStableSelfJarFileName());
+        boolean isStableJar = stableJar.getAbsolutePath().equalsIgnoreCase(jarFile.getAbsolutePath());
+        String jarFilename = isStableJar ? jarFile.getName() : stableJar.getName();
 
-        if (jarDir != null) {
-            String dirName = jarDir.getName().toLowerCase();
-            if (dirName.equals("minecraft") || dirName.equals(".minecraft")) {
-                instanceDir = jarDir.getParentFile();
-                subfolderPrefix = jarDir.getName() + "/";
+        File instanceDir = instanceRootFor(jarDir);
+        ModrinthDetection modrinthDetection = detectModrinthInstance(jarDir);
+
+        // Outside an instance there is nothing to install. A JAR copied here earlier is still replaced, because
+        // the user may have set up its launcher by hand.
+        if (modrinthDetection.instance != null || hasSupportedConfig(instanceDir) || (!isStableJar && stableJar.isFile())) {
+            // If the user double-clicks the JAR, start with a clean log for easier troubleshooting.
+            resetLogFilesForStartup();
+            takeWatcherTurn();
+
+            if (!isStableJar) {
+                try {
+                    copyWithRetry(jarFile.toPath(), stableJar.toPath());
+                } catch (Throwable copyErr) {
+                    // If we can't create the stable jar, don't install a broken prelaunch command.
+                    showErrorDialog(
+                        "Failed to create/replace " + stableJar.getName() + " next to the current JAR.\n\n" +
+                        "This usually means the file is currently in use (busy/locked) or blocked by antivirus.\n\n" +
+                        "Close MultiMC/Prism/any process using it and try again.\n\n" +
+                        "Reason: " + (copyErr.getMessage() != null ? copyErr.getMessage() : copyErr.toString())
+                    );
+                    return 1;
+                }
             }
+
+            // Prepare persistent DLL directory + Defender exclusion (may trigger UAC)
+            // This must be based on the stable launcher jar (e.g. Toolscreen.jar).
+            prepareDllFolderAndDefenderExclusionForInstall(stableJar);
         }
 
-        String jarRelativePath = subfolderPrefix + jarFilename;
+        String jarRelativePath = (instanceDir.equals(jarDir) ? "" : jarDir.getName() + "/") + jarFilename;
         String prelaunchCommand = "\\\"$INST_JAVA\\\" -jar \\\"$INST_DIR/" + jarRelativePath + "\\\"";
         String prelaunchCommandAtLauncher = "\"$INST_JAVA\" -jar \"$INST_DIR/" + jarRelativePath + "\"";
 
-        ModrinthDetection modrinthDetection = detectModrinthInstance(stableJarForLauncher.getParentFile());
         if (modrinthDetection.error != null) {
             // Same as the native installer: a database we could not read means we cannot tell whether this
             // is a Modrinth instance, so report the error instead of falling through to "no instance found".
@@ -281,8 +278,9 @@ public class Main {
         }
         ModrinthInstance modrinth = modrinthDetection.instance;
         if (modrinth != null) {
-            InstallResult result = installForModrinthProfile(stableJarForLauncher, modrinth);
+            InstallResult result = installForModrinthProfile(stableJar, jarRelativePath, modrinth);
             if (result.success) {
+                ensurePrelaunchTxtExists(instanceDir, jarDir);
                 showSuccessDialog(jarRelativePath, modrinth, instanceDir);
             } else {
                 showErrorDialog(result.error);
@@ -290,22 +288,22 @@ public class Main {
             return result.success ? 0 : 1;
         }
 
-        File instanceCfg = (instanceDir != null) ? new File(instanceDir, "instance.cfg") : null;
-        File instanceJson = (instanceDir != null) ? new File(instanceDir, "instance.json") : null;
+        File instanceCfg = new File(instanceDir, "instance.cfg");
+        File instanceJson = new File(instanceDir, "instance.json");
 
-        if (instanceCfg != null && instanceCfg.exists() && instanceCfg.isFile()) {
+        if (instanceCfg.isFile()) {
             InstallResult result = installPreLaunchCommand(instanceCfg, prelaunchCommand);
             if (result.success) {
-                ensurePrelaunchTxtExists(instanceDir);
+                ensurePrelaunchTxtExists(instanceDir, jarDir);
                 showSuccessDialog(jarRelativePath, instanceCfg, instanceDir);
             } else {
                 showErrorDialog(result.error);
             }
             return result.success ? 0 : 1;
-        } else if (instanceJson != null && instanceJson.exists() && instanceJson.isFile()) {
+        } else if (hasSupportedConfig(instanceDir)) {
             InstallResult result = installPreLaunchCommandJson(instanceJson, prelaunchCommandAtLauncher + " " + PRELAUNCH_ARG);
             if (result.success) {
-                ensurePrelaunchTxtExists(instanceDir);
+                ensurePrelaunchTxtExists(instanceDir, jarDir);
                 showSuccessDialog(jarRelativePath, instanceJson, instanceDir);
             } else {
                 showErrorDialog(result.error);
@@ -361,9 +359,7 @@ public class Main {
     private static ModrinthDetection detectModrinthInstance(File jarDir) {
         ModrinthDetection none = new ModrinthDetection(null, null);
         if (jarDir == null) return none;
-        File dir = canonicalize(jarDir);
-        if (isMinecraftDir(dir)) dir = dir.getParentFile();
-        if (dir == null) return none;
+        File dir = instanceRootFor(canonicalize(jarDir));
 
         File profilesDir = dir.getParentFile();
         if (profilesDir == null || !profilesDir.getName().equals("profiles")) return none;
@@ -451,6 +447,27 @@ public class Main {
         return n.equals("minecraft") || n.equals(".minecraft");
     }
 
+    private static boolean isInstanceDir(File dir) {
+        File parent = dir.getParentFile();
+        return new File(dir, "instance.cfg").isFile() || new File(dir, "instance.json").isFile()
+            || (parent != null && parent.getName().equals("profiles"));
+    }
+
+    private static boolean hasSupportedConfig(File dir) {
+        File instanceJson = new File(dir, "instance.json");
+        return new File(dir, "instance.cfg").isFile() || (instanceJson.isFile() && !InstanceJson.isGdLauncher(instanceJson));
+    }
+
+    /**
+     * The instance that a folder belongs to. A folder named minecraft or .minecraft is the game folder inside
+     * the instance, unless it is an instance with that name itself.
+     */
+    static File instanceRootFor(File dir) {
+        File parent = dir.getParentFile();
+        if (parent == null || !isMinecraftDir(dir)) return dir;
+        return !isInstanceDir(parent) && isInstanceDir(dir) ? dir : parent;
+    }
+
     private static String escapeForErrorDialog(String s) {
         if (s == null) return "";
         String trimmed = s.length() > 200 ? s.substring(0, 200) + "…" : s;
@@ -463,21 +480,34 @@ public class Main {
             .replace("\r", "");
     }
 
-    // Current Modrinth App versions expand $INST_JAVA in hooks to the Java this instance launches with, so
-    // the hook keeps working when the installer's own Java is updated, removed or 32-bit. Databases with
-    // the legacy profiles table belong to app versions without expansion, so they keep the installer's
-    // javaw.exe, which avoids a console window.
-    private static String modrinthWrapperCommand(File stableJar, boolean currentSchema) {
-        String java = currentSchema ? "$INST_JAVA" : getJavawExePath();
-        return "\"" + java + "\" -jar \"" + stableJar.getAbsolutePath() + "\" " + PRELAUNCH_ARG;
+    // Where the app expands variables, $INST_JAVA is the Java this instance launches with, so the hook keeps
+    // working when the installer's own Java is updated, removed or 32-bit. Other app versions get the
+    // installer's javaw.exe, which avoids a console window.
+    static String modrinthWrapperCommand(File stableJar, String jarRelativePath, boolean expandsHookVariables) {
+        String java = expandsHookVariables ? "$INST_JAVA" : getJavawExePath();
+        // Modrinth's app directory can be moved, so avoid an absolute path where the app allows it.
+        String jar = expandsHookVariables ? "$INST_DIR/" + jarRelativePath : stableJar.getAbsolutePath();
+        return "\"" + java + "\" -jar \"" + jar + "\" " + PRELAUNCH_ARG;
     }
 
-    private static InstallResult installForModrinthProfile(File stableJar, ModrinthInstance modrinth) {
+    private static InstallResult installForModrinthProfile(File stableJar, String jarRelativePath, ModrinthInstance modrinth) {
         return withModrinthDb(modrinth, conn -> {
             ModrinthHook hook = readModrinthHook(conn, modrinth.profilePath);
             if (hook == null) return profileNotFound(modrinth.profilePath);
-            return writeModrinthHook(conn, modrinth.profilePath, hook, modrinthWrapperCommand(stableJar, hook.currentSchema));
+            return writeModrinthHook(conn, modrinth.profilePath, hook,
+                modrinthWrapperCommand(stableJar, jarRelativePath, modrinthExpandsHookVariables(conn)));
         });
+    }
+
+    // Modrinth App 0.17.4 and later expand variables such as $INST_DIR in hooks. The database does not record
+    // the app version, and 0.17.3 has the same migrations as 0.17.4, so look for a later migration.
+    static boolean modrinthExpandsHookVariables(java.sql.Connection conn) {
+        try (java.sql.Statement st = conn.createStatement();
+             java.sql.ResultSet rs = st.executeQuery("SELECT 1 FROM _sqlx_migrations WHERE version >= 20260805120000")) {
+            return rs.next();
+        } catch (java.sql.SQLException e) {
+            return false;
+        }
     }
 
     private static InstallResult clearModrinthPreLaunchHook(ModrinthInstance modrinth) {
@@ -617,16 +647,16 @@ public class Main {
      * Create an empty prelaunch.txt file in the instance root folder (best-effort).
      *
      * This is used as a user-editable prelaunch chain file. If the file already exists,
-     * it is left untouched.
+     * it is left untouched. An empty file would also replace one that findPrelaunchTxt still uses.
      */
-    private static void ensurePrelaunchTxtExists(File instanceDir) {
+    static void ensurePrelaunchTxtExists(File instanceDir, File jarDir) {
         if (instanceDir == null || !instanceDir.isDirectory()) {
             return;
         }
 
         try {
             File f = new File(instanceDir, "prelaunch.txt");
-            if (f.exists()) {
+            if (f.exists() || findPrelaunchTxt(instanceDir, jarDir).isFile()) {
                 return;
             }
 
@@ -1570,30 +1600,7 @@ public class Main {
             String scriptText =
                 "param([string]$TargetPath, [string]$SelfJarPath, [string]$OutFile)\n" +
                 "$ErrorActionPreference='Stop'\n" +
-                "function Normalize([string]$p) {\n" +
-                "  if ($p -eq $null) { return '' }\n" +
-                "  $s = ($p.ToString()).Trim()\n" +
-                "  if ($s.Length -gt 0 -and [int]$s[0] -eq 0xFEFF) { $s = $s.Substring(1).Trim() }\n" +
-                "  $s = $s -replace '/', '\\\\'\n" +
-                "  if ($s.StartsWith('\\\\?\\UNC\\')) { $s = '\\\\' + $s.Substring(8) }\n" +
-                "  elseif ($s.StartsWith('\\\\?\\')) { $s = $s.Substring(4) }\n" +
-                "  try { $s = [System.IO.Path]::GetFullPath($s) } catch {}\n" +
-                "  while ($s.EndsWith('\\\\') -and $s.Length -gt 3) {\n" +
-                "    if ($s.Length -eq 3 -and $s[1] -eq ':' -and $s[2] -eq '\\\\') { break }\n" +
-                "    $s = $s.Substring(0, $s.Length-1)\n" +
-                "  }\n" +
-                "  if ($s.EndsWith('\\\\*')) { $s = $s.Substring(0, $s.Length-2) }\n" +
-                "  return $s\n" +
-                "}\n" +
-                "function Covered([string]$ex, [string]$want) {\n" +
-                "  $e = (Normalize $ex)\n" +
-                "  $w = (Normalize $want)\n" +
-                "  if ([string]::IsNullOrWhiteSpace($e) -or [string]::IsNullOrWhiteSpace($w)) { return $false }\n" +
-                "  if ($e.Equals($w, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }\n" +
-                "  if (-not $e.EndsWith('\\\\')) { $e = $e + '\\\\' }\n" +
-                "  if (-not $w.EndsWith('\\\\')) { $w = $w + '\\\\' }\n" +
-                "  return $w.StartsWith($e, [System.StringComparison]::OrdinalIgnoreCase)\n" +
-                "}\n" +
+                DEFENDER_PATH_FUNCTIONS +
                 "function IsCoveredByPref([string]$want) {\n" +
                 "  try {\n" +
                 "    $pref = Get-MpPreference\n" +
@@ -1632,12 +1639,12 @@ public class Main {
                 "    $covered = IsCoveredByPref $want\n" +
                 "    if (-not $covered) {\n" +
                 "      try { Add-MpPreference -ExclusionPath $t | Out-Null } catch { }\n" +
+                "      try {\n" +
+                "        $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
+                "        if (-not (Test-Path -LiteralPath $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n" +
+                "        New-ItemProperty -Path $regPath -Name $want -PropertyType DWord -Value 0 -Force | Out-Null\n" +
+                "      } catch { }\n" +
                 "    }\n" +
-                "    try {\n" +
-                "      $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
-                "      if (-not (Test-Path -LiteralPath $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n" +
-                "      New-ItemProperty -Path $regPath -Name $want -PropertyType DWord -Value 0 -Force | Out-Null\n" +
-                "    } catch { }\n" +
                 "  }\n" +
                 "  # Verify with retries (Defender can update asynchronously).\n" +
                 "  $ok = $false\n" +
@@ -1692,6 +1699,33 @@ public class Main {
             return 1;
         }
     }
+
+    /** Compares paths the way Defender applies folder exclusions: an excluded folder covers what is in it. */
+    static final String DEFENDER_PATH_FUNCTIONS =
+        "function Normalize([string]$p) {\n" +
+        "  if ($p -eq $null) { return '' }\n" +
+        "  $s = ($p.ToString()).Trim()\n" +
+        "  if ($s.Length -gt 0 -and [int]$s[0] -eq 0xFEFF) { $s = $s.Substring(1).Trim() }\n" +
+        "  $s = $s -replace '/', '\\\\'\n" +
+        "  if ($s.StartsWith('\\\\?\\UNC\\')) { $s = '\\\\' + $s.Substring(8) }\n" +
+        "  elseif ($s.StartsWith('\\\\?\\')) { $s = $s.Substring(4) }\n" +
+        "  try { $s = [System.IO.Path]::GetFullPath($s) } catch {}\n" +
+        "  while ($s.EndsWith('\\') -and $s.Length -gt 3) {\n" +
+        "    if ($s.Length -eq 3 -and $s[1] -eq ':' -and $s[2] -eq '\\') { break }\n" +
+        "    $s = $s.Substring(0, $s.Length-1)\n" +
+        "  }\n" +
+        "  if ($s.EndsWith('\\*')) { $s = $s.Substring(0, $s.Length-2) }\n" +
+        "  return $s\n" +
+        "}\n" +
+        "function Covered([string]$ex, [string]$want) {\n" +
+        "  $e = (Normalize $ex)\n" +
+        "  $w = (Normalize $want)\n" +
+        "  if ([string]::IsNullOrWhiteSpace($e) -or [string]::IsNullOrWhiteSpace($w)) { return $false }\n" +
+        "  if ($e.Equals($w, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }\n" +
+        "  if (-not $e.EndsWith('\\')) { $e = $e + '\\' }\n" +
+        "  if (-not $w.EndsWith('\\')) { $w = $w + '\\' }\n" +
+        "  return $w.StartsWith($e, [System.StringComparison]::OrdinalIgnoreCase)\n" +
+        "}\n";
 
     private static void safeWriteTextFile(File f, String text) {
         if (f == null) {
@@ -2017,6 +2051,16 @@ public class Main {
         return new File(new File(new File(userHome, ".config"), getBrandedConfigFolderName()), "dlls");
     }
 
+    /**
+     * A PowerShell command that prints one path per line in UTF-8. Redirected output otherwise uses the OEM
+     * code page, which garbles non-ASCII user names. Where policy blocks .NET calls (Constrained Language
+     * Mode), it prints them that way.
+     */
+    static String printPathsCommand(String expression) {
+        return "try { $p=@(" + expression + "); try { $b=[Text.Encoding]::UTF8.GetBytes($p -join [char]10); "
+            + "[Console]::OpenStandardOutput().Write($b,0,$b.Length) } catch { $p } } catch { exit 1 }";
+    }
+
     // <compatibility-policy>
     private static class DefenderExclusionResult {
         final boolean success;
@@ -2025,181 +2069,6 @@ public class Main {
         DefenderExclusionResult(boolean success, String details) {
             this.success = success;
             this.details = details;
-        }
-    }
-
-    private static DefenderExclusionResult tryAddWindowsDefenderExclusionWithUac(File dir) {
-        if (dir == null) {
-            return new DefenderExclusionResult(false, "No directory provided");
-        }
-        if (!isWindows()) {
-            return new DefenderExclusionResult(true, null);
-        }
-
-        String path = normalizePathForDefenderExclusionCheck(dir.getAbsolutePath());
-
-        // Single-UAC policy:
-        // We intentionally consolidate all elevated operations into ONE PowerShell elevation.
-        // This prevents scenarios where we would prompt multiple times (e.g. elevated reg.exe + elevated PS).
-        final String exclusionsKey = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths";
-
-        // If already present, treat as success.
-        if (isDefenderExclusionPresent(exclusionsKey, path)) {
-            return new DefenderExclusionResult(true, null);
-        }
-
-        DefenderExclusionResult r = tryAddWindowsDefenderExclusionViaMpPreference(dir);
-        // If the PowerShell script returned success, it already verified exclusion state while running elevated.
-        // Do not re-check using non-admin methods here.
-        if (r != null && r.success) {
-            return new DefenderExclusionResult(true, null);
-        }
-
-        String details = (r != null && r.details != null && !r.details.trim().isEmpty())
-            ? r.details.trim()
-            : "Access denied, UAC cancelled, or blocked by Defender policy/tamper protection";
-        return new DefenderExclusionResult(false, details);
-    }
-
-    private static DefenderExclusionResult tryAddWindowsDefenderExclusionViaMpPreference(File dir) {
-        if (dir == null) {
-            return new DefenderExclusionResult(false, "No directory provided");
-        }
-        if (!isWindows()) {
-            return new DefenderExclusionResult(true, null);
-        }
-
-        String path = dir.getAbsolutePath();
-        String psExe = getPowerShellExePath();
-        if (psExe == null || psExe.trim().isEmpty()) {
-            return new DefenderExclusionResult(false, "PowerShell not available");
-        }
-
-        File script = null;
-        try {
-            script = File.createTempFile("easyinject-defender-", ".ps1");
-            script.deleteOnExit();
-
-            // NOTE: This script is used in the single-UAC flow.
-            // It attempts both the Defender cmdlets (Get/Add-MpPreference) and the registry exclusion key.
-            // It also re-checks coverage (parent exclusion covers child) to avoid unnecessary failures.
-            String scriptText =
-                "param([string]$TargetPath)\n" +
-                "$ErrorActionPreference='Stop'\n" +
-                "function Normalize([string]$p) {\n" +
-                "  if ($p -eq $null) { return '' }\n" +
-                "  $s = ($p.ToString()).Trim()\n" +
-                "  if ($s.Length -gt 0 -and [int]$s[0] -eq 0xFEFF) { $s = $s.Substring(1).Trim() }\n" +
-                "  if (($s.StartsWith('\\\"') -and $s.EndsWith('\\\"')) -or ($s.StartsWith(" +
-                "'\''" +
-                " ) -and $s.EndsWith(" +
-                "'\''" +
-                "))) { $s = $s.Substring(1, $s.Length-2).Trim() }\n" +
-                "  $s = $s -replace '/', '\\\\'\n" +
-                "  if ($s.StartsWith('\\\\?\\UNC\\')) { $s = '\\\\' + $s.Substring(8) }\n" +
-                "  elseif ($s.StartsWith('\\\\?\\')) { $s = $s.Substring(4) }\n" +
-                "  try { $s = [System.IO.Path]::GetFullPath($s) } catch {}\n" +
-                "  while ($s.EndsWith('\\\\') -and $s.Length -gt 3) {\n" +
-                "    if ($s.Length -le 3) { break }\n" +
-                "    if ($s.Length -eq 3 -and $s[1] -eq ':' -and $s[2] -eq '\\\\') { break }\n" +
-                "    $s = $s.Substring(0, $s.Length-1)\n" +
-                "  }\n" +
-                "  if ($s.EndsWith('\\\\*')) { $s = $s.Substring(0, $s.Length-2) }\n" +
-                "  return $s\n" +
-                "}\n" +
-                "function Covered([string]$ex, [string]$want) {\n" +
-                "  $e = (Normalize $ex)\n" +
-                "  $w = (Normalize $want)\n" +
-                "  if ([string]::IsNullOrWhiteSpace($e) -or [string]::IsNullOrWhiteSpace($w)) { return $false }\n" +
-                "  if ($e.Equals($w, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }\n" +
-                "  if (-not $e.EndsWith('\\\\')) { $e = $e + '\\\\' }\n" +
-                "  if (-not $w.EndsWith('\\\\')) { $w = $w + '\\\\' }\n" +
-                "  return $w.StartsWith($e, [System.StringComparison]::OrdinalIgnoreCase)\n" +
-                "}\n" +
-                "try {\n" +
-                "  if (-not (Test-Path -LiteralPath $TargetPath)) { New-Item -ItemType Directory -Force -Path $TargetPath | Out-Null }\n" +
-                "  $want = Normalize $TargetPath\n" +
-                "  $already = $false\n" +
-                "  try {\n" +
-                "    $pref = Get-MpPreference\n" +
-                "    if ($pref -ne $null -and $pref.ExclusionPath -ne $null) {\n" +
-                "      foreach ($ex in $pref.ExclusionPath) { if (Covered $ex $want) { $already = $true; break } }\n" +
-                "    }\n" +
-                "  } catch { }\n" +
-                "  if (-not $already) {\n" +
-                "    try { Add-MpPreference -ExclusionPath $TargetPath | Out-Null } catch { }\n" +
-                "  }\n" +
-                "  # Also add registry exclusion value (best effort).\n" +
-                "  try {\n" +
-                "    $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
-                "    if (-not (Test-Path -LiteralPath $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n" +
-                "    New-ItemProperty -Path $regPath -Name $want -PropertyType DWord -Value 0 -Force | Out-Null\n" +
-                "  } catch { }\n" +
-                "  # Re-check (cmdlet first, registry second). Defender can update asynchronously,\n" +
-                "  # so retry for a short period before failing.\n" +
-                "  $ok = $false\n" +
-                "  for ($i = 0; $i -lt 15 -and -not $ok; $i++) {\n" +
-                "    try {\n" +
-                "      $pref2 = Get-MpPreference\n" +
-                "      if ($pref2 -ne $null -and $pref2.ExclusionPath -ne $null) {\n" +
-                "        foreach ($ex2 in $pref2.ExclusionPath) { if (Covered $ex2 $want) { $ok = $true; break } }\n" +
-                "      }\n" +
-                "    } catch { }\n" +
-                "    if (-not $ok) {\n" +
-                "      try {\n" +
-                "        $regPath2 = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
-                "        $props = (Get-ItemProperty -Path $regPath2 -ErrorAction Stop).PSObject.Properties\n" +
-                "        foreach ($pr in $props) {\n" +
-                "          if ($pr.Name -in 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider') { continue }\n" +
-                "          if (Covered $pr.Name $want) { $ok = $true; break }\n" +
-                "        }\n" +
-                "      } catch { }\n" +
-                "    }\n" +
-                "    if (-not $ok) { Start-Sleep -Milliseconds 300 }\n" +
-                "  }\n" +
-                "  if ($ok) { exit 0 }\n" +
-                "  Write-Output 'Defender exclusion still not detected after attempt.'\n" +
-                "  exit 1\n" +
-                "} catch {\n" +
-                "  Write-Output ($_.Exception.Message)\n" +
-                "  exit 1\n" +
-                "}\n";
-
-            FileWriter fw = new FileWriter(script);
-            try {
-                fw.write(scriptText);
-            } finally {
-                try { fw.close(); } catch (Throwable ignored) {}
-            }
-
-            // 1) Try without elevation first (no UAC).
-            ExecResult direct = execCommandCapture(new String[] {
-                psExe,
-                "-NoProfile",
-                "-WindowStyle", "Hidden",
-                "-ExecutionPolicy", "Bypass",
-                "-File", script.getAbsolutePath(),
-                "-TargetPath", path
-            });
-            if (direct.exitCode == 0) {
-                return new DefenderExclusionResult(true, null);
-            }
-
-            // 2) Elevate once via UAC.
-            // Keep the PowerShell window hidden (UAC prompt still appears).
-            String params = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" + script.getAbsolutePath() + "\" -TargetPath \"" + path + "\"";
-            ExecResult elevated = execElevatedAndWait(psExe, params, 90_000);
-            if (elevated.exitCode == 0) {
-                return new DefenderExclusionResult(true, null);
-            }
-
-            String details = (direct.output != null && !direct.output.trim().isEmpty()) ? direct.output.trim() : "Add-MpPreference failed";
-            if (elevated.output != null && !elevated.output.trim().isEmpty()) {
-                details = details + "\n" + elevated.output.trim();
-            }
-            return new DefenderExclusionResult(false, details);
-        } catch (Throwable t) {
-            return new DefenderExclusionResult(false, t.getClass().getName() + ": " + t.getMessage());
         }
     }
 
@@ -2305,7 +2174,7 @@ public class Main {
             "-WindowStyle", "Hidden",
             "-ExecutionPolicy", "Bypass",
             "-Command",
-            "try { (Get-MpPreference).ExclusionPath | ForEach-Object { $_ } } catch { exit 1 }"
+            printPathsCommand("(Get-MpPreference).ExclusionPath")
         });
         if (r.exitCode != 0 || r.output == null) {
             return false;
@@ -2631,7 +2500,7 @@ public class Main {
 //|    private static boolean isReducedDefenderExclusionPresent(String path) {
 //|        String wanted = normalizeReducedDefenderPath(path);
 //|        if (wanted.isEmpty()) return false;
-//|        String command = "try { (Get-MpPreference).ExclusionPath | ForEach-Object { $_ } } catch { exit 1 }";
+//|        String command = printPathsCommand("(Get-MpPreference).ExclusionPath");
 //|        ReducedExecResult result = execReducedCommand(new String[] {
 //|            getPowerShellExePathReduced(), "-NoProfile", "-NonInteractive", "-Command", command
 //|        });
@@ -2774,11 +2643,9 @@ public class Main {
      */
     private static InstallResult installPreLaunchCommand(File instanceCfg, String command) {
         try {
-            if (command != null && !command.trim().isEmpty()) {
-                InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
-                if (!closeResult.success) {
-                    return closeResult;
-                }
+            InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
+            if (!closeResult.success) {
+                return closeResult;
             }
 
             // Read after closing: the launcher may flush settings on exit.
@@ -2799,15 +2666,12 @@ public class Main {
      */
     private static InstallResult installPreLaunchCommandJson(File instanceJson, String command) {
         try {
+            InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
+            boolean installing = !command.isEmpty();
+            if (!AtLauncherSupport.ensureClosedInteractive(installing ? "Install" : "Uninstall"))
+                return new InstallResult(false, (installing ? "Installation" : "Uninstall") + " cancelled by user.");
+            // Closing a launcher may flush its settings. Preserve those final changes.
             JsonObject root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            if (command != null && !command.trim().isEmpty()) {
-                InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
-                if (!closeResult.success) return closeResult;
-                if (!AtLauncherSupport.ensureClosedInteractive())
-                    return new InstallResult(false, "Installation cancelled by user.");
-                // Closing a launcher may flush its settings. Preserve those final changes.
-                root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            }
             ConfigFile.write(instanceJson.toPath(), InstanceJson.update(root, command));
             return new InstallResult(true, null);
         } catch (Exception e) {
@@ -2823,7 +2687,7 @@ public class Main {
         final long timeoutMs = 10000L;
 
         try {
-            saveRunningLauncherPathsForRestart();
+            saveRunningLaunchersForRestart();
 
             for (String imageName : imageNames) {
                 killProcessesByImageName(imageName);
@@ -2833,7 +2697,7 @@ public class Main {
             while (System.currentTimeMillis() < deadline) {
                 List<String> stillRunning = new ArrayList<String>();
                 for (String imageName : imageNames) {
-                    if (isProcessRunningByImageName(imageName)) {
+                    if (ProcessUtils.isImageRunning(imageName)) {
                         stillRunning.add(imageName);
                     }
                 }
@@ -2850,7 +2714,7 @@ public class Main {
 
             List<String> stillRunning = new ArrayList<String>();
             for (String imageName : imageNames) {
-                if (isProcessRunningByImageName(imageName)) {
+                if (ProcessUtils.isImageRunning(imageName)) {
                     stillRunning.add(imageName);
                 }
             }
@@ -2869,25 +2733,9 @@ public class Main {
     }
 
     /**
-     * Save full executable paths of currently running launcher processes for later restart.
+     * Save how to reopen the currently running launchers (PrismLauncher/MultiMC).
      */
-    private static void saveRunningLauncherPathsForRestart() {
-        List<String> runningPaths = getRunningLauncherExecutablePaths();
-        synchronized (savedLauncherPathsForRestart) {
-            for (String path : runningPaths) {
-                if (path != null && !path.trim().isEmpty()) {
-                    savedLauncherPathsForRestart.add(path.trim());
-                }
-            }
-        }
-    }
-
-    /**
-     * Query running launcher executable paths for PrismLauncher/MultiMC (case-insensitive).
-     */
-    private static List<String> getRunningLauncherExecutablePaths() {
-        List<String> paths = new ArrayList<String>();
-
+    private static void saveRunningLaunchersForRestart() {
         try {
             List<ProcessUtils.ProcessInfo> launchers = ProcessUtils.findProcessesByImageNames(
                 "prismlauncher.exe",
@@ -2895,52 +2743,71 @@ public class Main {
             );
 
             for (ProcessUtils.ProcessInfo proc : launchers) {
-                String fullPath = ProcessUtils.getProcessExecutablePath(proc.processId);
-                if (fullPath != null) {
-                    String trimmed = fullPath.trim();
-                    if (!trimmed.isEmpty()) {
-                        paths.add(trimmed);
+                String path = ProcessUtils.getProcessExecutablePath(proc.processId);
+                if (path == null || path.trim().isEmpty()) {
+                    continue;
+                }
+                List<String> command = launcherRestartCommand(path.trim(),
+                    ProcessUtils.getProcessCommandLine(proc.processId),
+                    ProcessUtils.getProcessWorkingDirectory(proc.processId));
+                synchronized (savedLauncherCommandsForRestart) {
+                    if (!savedLauncherCommandsForRestart.contains(command)) {
+                        savedLauncherCommandsForRestart.add(command);
                     }
                 }
             }
         } catch (Exception e) {
             // Best-effort capture only.
         }
-
-        return paths;
     }
 
     /**
-     * Relaunch previously closed launcher executables and clear the saved list.
+     * The command that reopens a launcher with the data folder it was using. Its other options are left out:
+     * --launch, for example, would start a game.
+     */
+    static List<String> launcherRestartCommand(String executable, String commandLine, String workingDirectory) {
+        List<String> command = new ArrayList<String>();
+        command.add(executable);
+
+        String dir = "";
+        String[] args = Shell32Util.CommandLineToArgv(commandLine);
+        for (int i = 1; i < args.length; i++) {
+            if ((args[i].equals("-d") || args[i].equals("--dir")) && i + 1 < args.length) {
+                dir = args[++i];
+            } else if (args[i].startsWith("-d=") || args[i].startsWith("--dir=")) {
+                dir = args[i].substring(args[i].indexOf('=') + 1);
+            }
+        }
+        if (!dir.isEmpty()) {
+            // The launcher makes its data folder the working directory, so that is where a relative path led.
+            boolean absolute = new File(dir).isAbsolute();
+            File dataDir = new File(absolute ? dir : workingDirectory);
+            if (absolute ? dataDir.isDirectory()
+                    : new File(dataDir, "prismlauncher.cfg").isFile() || new File(dataDir, "multimc.cfg").isFile()) {
+                command.add("--dir");
+                command.add(dataDir.getPath());
+            }
+        }
+        return command;
+    }
+
+    /**
+     * Relaunch previously closed launchers and clear the saved list.
      */
     private static void restartSavedLaunchersAfterConfirmation() {
-        List<String> toRestart = new ArrayList<String>();
-        synchronized (savedLauncherPathsForRestart) {
-            if (savedLauncherPathsForRestart.isEmpty()) {
-                return;
-            }
-            toRestart.addAll(savedLauncherPathsForRestart);
-            savedLauncherPathsForRestart.clear();
+        List<List<String>> toRestart;
+        synchronized (savedLauncherCommandsForRestart) {
+            toRestart = new ArrayList<List<String>>(savedLauncherCommandsForRestart);
+            savedLauncherCommandsForRestart.clear();
         }
 
-        for (String rawPath : toRestart) {
-            if (rawPath == null) {
-                continue;
-            }
-            String path = rawPath.trim();
-            if (path.startsWith("\"") && path.endsWith("\"") && path.length() >= 2) {
-                path = path.substring(1, path.length() - 1);
-            }
-            if (path.isEmpty()) {
-                continue;
-            }
-
+        for (List<String> command : toRestart) {
             try {
-                File exe = new File(path);
+                File exe = new File(command.get(0));
                 if (!exe.exists() || !exe.isFile()) {
                     continue;
                 }
-                ProcessBuilder pb = new ProcessBuilder(path);
+                ProcessBuilder pb = new ProcessBuilder(command);
                 File parent = exe.getParentFile();
                 if (parent != null && parent.isDirectory()) {
                     pb.directory(parent);
@@ -2982,58 +2849,6 @@ public class Main {
 //|            }
 //|        }
         // </reduced-policy>
-    }
-
-    /**
-     * Check whether at least one process with the given image name is running.
-     */
-    private static boolean isProcessRunningByImageName(String imageName) {
-        if (imageName == null || imageName.trim().isEmpty()) {
-            return false;
-        }
-
-        try {
-            ProcessCapture.Result result = ProcessCapture.run(new String[]{
-                "tasklist.exe", "/FI", "IMAGENAME eq " + imageName, "/FO", "CSV", "/NH"
-            }, 10000);
-            // A failed query cannot establish that it is safe to overwrite settings.
-            if (result.exitCode != 0) return true;
-            String output = result.output;
-
-            String imageLower = imageName.toLowerCase();
-            String[] rows = output.split("\\r?\\n");
-            for (String row : rows) {
-                if (row == null) {
-                    continue;
-                }
-                String trimmed = row.trim();
-                if (trimmed.isEmpty()) {
-                    continue;
-                }
-                // tasklist /FO CSV /NH returns: "Image Name","PID","Session Name","Session#","Mem Usage"
-                // Match the first CSV field exactly to avoid accidental substring matches.
-                String normalized = trimmed;
-                if (normalized.startsWith("\"") && normalized.endsWith("\"")) {
-                    // keep as-is; split below handles quotes better than naive substring
-                }
-                String[] cols = normalized.split("\",\"");
-                if (cols.length > 0) {
-                    String first = cols[0].replace("\"", "").trim().toLowerCase();
-                    if (imageLower.equals(first)) {
-                        return true;
-                    }
-                }
-
-                // Fallback for unexpected output format
-                String lowered = trimmed.toLowerCase();
-                if (lowered.startsWith("\"" + imageLower + "\"")) {
-                    return true;
-                }
-            }
-            return false;
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     /**
@@ -3090,11 +2905,13 @@ public class Main {
      * Show success dialog after installation with an undo option.
      */
     private static void showSuccessDialog(String jarFilename, final File instanceCfg, File instanceDir) {
-        showSuccessDialogImpl(jarFilename, instanceDir, () -> uninstallStandard(instanceCfg));
+        boolean isAtLauncher = instanceCfg.getName().toLowerCase().endsWith(".json");
+        showSuccessDialogImpl(jarFilename, instanceDir, () -> uninstallStandard(instanceCfg), isAtLauncher ? ""
+            : "\nIf Prism Launcher or MultiMC is open, it is closed now and reopened when you close the installer.");
     }
 
     private static void showSuccessDialog(String jarFilename, final ModrinthInstance modrinth, File instanceDir) {
-        showSuccessDialogImpl(jarFilename, instanceDir, () -> clearModrinthPreLaunchHook(modrinth));
+        showSuccessDialogImpl(jarFilename, instanceDir, () -> clearModrinthPreLaunchHook(modrinth), "");
     }
 
     private static InstallResult uninstallStandard(File instanceCfg) {
@@ -3104,7 +2921,8 @@ public class Main {
         return installPreLaunchCommand(instanceCfg, "");
     }
 
-    private static void showSuccessDialogImpl(String jarFilename, File instanceDir, final java.util.function.Supplier<InstallResult> uninstaller) {
+    private static void showSuccessDialogImpl(String jarFilename, File instanceDir, final java.util.function.Supplier<InstallResult> uninstaller,
+                                              final String uninstallNote) {
         try {
             applyDarkTheme();
 
@@ -3146,7 +2964,7 @@ public class Main {
                     // Confirmation dialog
                     int choice = javax.swing.JOptionPane.showConfirmDialog(
                         javax.swing.SwingUtilities.getWindowAncestor(uninstallBtn),
-                        "Are you sure you want to undo the installation?\nThis will remove the launcher integration.",
+                        "Are you sure you want to undo the installation?\nThis will remove the launcher integration." + uninstallNote,
                         "Confirm Uninstall",
                         javax.swing.JOptionPane.YES_NO_OPTION,
                         javax.swing.JOptionPane.WARNING_MESSAGE
@@ -3512,7 +3330,7 @@ public class Main {
             if (jarDir == null) {
                 return null;
             }
-            return isMinecraftDir(jarDir) ? jarDir.getParentFile() : jarDir;
+            return instanceRootFor(jarDir);
         } catch (Throwable ignored) {
             return null;
         }
@@ -3709,6 +3527,9 @@ public class Main {
 
         System.out.println("[" + PROJECT_NAME + "] Starting launcher mode");
 
+        // Do this before the update check: a leftover watcher keeps the JAR open.
+        takeWatcherTurn();
+
         if (!runInstancePrelaunchTxtChain()) {
             return 1;
         }
@@ -3761,6 +3582,11 @@ public class Main {
             command.add("-jar");
             command.add(jarPath);
             command.add(WATCHER_ARG);
+            ProcessUtils.ProcessIdentity launcher = ProcessUtils.findLauncher();
+            if (launcher != null) {
+                command.add(LAUNCHER_ARG);
+                command.add(launcher.toString());
+            }
 
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.directory(new File(workingDir));
@@ -3798,11 +3624,11 @@ public class Main {
 
             StringBuilder body = new StringBuilder();
             body.append("<html><body style='width: 460px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>");
-            body.append("<p style='margin:0 0 12px 0; color:#35ab4d; font-size: 26px;'><b>Update Installed</b></p>");
+            body.append("<p style='margin:0 0 12px 0; color:#35ab4d; font-size: 26px;'><b>Update Ready</b></p>");
             body.append("<p style='margin:0 0 12px 0; font-size: 18px;'><b>Please start the instance again.</b></p>");
             body.append("<p style='margin:0 0 10px 0; color:#c7ced6; font-size: 13px;'>");
-            body.append("This window appeared because ").append(escapeHtml(PROJECT_NAME)).append(" updated itself.");
-            body.append(" The game launch was stopped on purpose so the updated JAR can be applied safely.");
+            body.append("This window appeared because ").append(escapeHtml(PROJECT_NAME)).append(" downloaded an update.");
+            body.append(" The game launch was stopped on purpose so the update can be installed when you close this message.");
             body.append("</p>");
             body.append("<p style='margin:0; color:#9e9e9e; font-size: 12px;'>");
             body.append("Close this message, then click <b>Play</b> / <b>Launch</b> again in your launcher.");
@@ -3822,10 +3648,10 @@ public class Main {
         } catch (Throwable ignored) {
             // Fallback: console output (may not be visible in launcher context, but best-effort).
             System.out.println("=======================================================");
-            System.out.println("  UPDATE INSTALLED — RESTART REQUIRED");
+            System.out.println("  UPDATE READY — RESTART REQUIRED");
             System.out.println("=======================================================");
             System.out.println();
-            System.out.println("" + PROJECT_NAME + " updated itself.");
+            System.out.println("" + PROJECT_NAME + " downloaded an update and will install it now.");
             System.out.println("Start the instance again in your launcher.");
             System.out.println();
         }
@@ -3841,20 +3667,17 @@ public class Main {
             return true;
         }
 
-        File prelaunchTxt = new File(instanceRoot, "prelaunch.txt");
-        if (!prelaunchTxt.exists() || !prelaunchTxt.isFile()) {
+        String jarPath = safeGetJarPathOrNull();
+        File prelaunchTxt = findPrelaunchTxt(instanceRoot, jarPath != null ? new File(jarPath).getParentFile() : null);
+        if (!prelaunchTxt.isFile()) {
             return true;
         }
 
         System.out.println("[" + PROJECT_NAME + "] Executing prelaunch.txt chain...");
 
-        BufferedReader reader = null;
         try {
-            reader = new BufferedReader(new InputStreamReader(new FileInputStream(prelaunchTxt), Charset.defaultCharset()));
-
-            String line;
             int lineNo = 0;
-            while ((line = reader.readLine()) != null) {
+            for (String line : readPrelaunchLines(Files.readAllBytes(prelaunchTxt.toPath()), ansiCharset())) {
                 lineNo++;
 
                 String trimmed = line.trim();
@@ -3867,12 +3690,7 @@ public class Main {
 
                 System.out.println("[" + PROJECT_NAME + "] prelaunch.txt#" + lineNo + ": " + trimmed);
 
-                ProcessBuilder pb = new ProcessBuilder("cmd", "/C", trimmed);
-                pb.directory(instanceRoot);
-                pb.inheritIO();
-
-                Process p = pb.start();
-                int exit = p.waitFor();
+                int exit = runPrelaunchLine(trimmed, prelaunchTxt.getParentFile());
                 if (exit != 0) {
                     System.err.println("[" + PROJECT_NAME + "] prelaunch.txt line " + lineNo + " failed with exit code: " + exit);
                     return false;
@@ -3887,18 +3705,122 @@ public class Main {
         } catch (Exception e) {
             System.err.println("[" + PROJECT_NAME + "] Failed to execute prelaunch.txt: " + (e.getMessage() != null ? e.getMessage() : e.toString()));
             return false;
-        } finally {
-            if (reader != null) {
-                try { reader.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * prelaunch.txt in the instance root. Earlier versions took an instance folder named minecraft for the game
+     * folder and used the file next to it, so that file still works when the instance has none.
+     */
+    static File findPrelaunchTxt(File instanceRoot, File jarDir) {
+        File file = new File(instanceRoot, "prelaunch.txt");
+        if (!file.isFile() && instanceRoot.equals(jarDir) && isMinecraftDir(jarDir)) {
+            return new File(jarDir.getParentFile(), "prelaunch.txt");
+        }
+        return file;
+    }
+
+    /** Decodes prelaunch.txt as UTF-8, with or without a byte order mark, or else as ANSI text. */
+    static List<String> readPrelaunchLines(byte[] bytes, Charset ansi) {
+        int start = bytes.length >= 3 && bytes[0] == (byte) 0xEF && bytes[1] == (byte) 0xBB && bytes[2] == (byte) 0xBF ? 3 : 0;
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes, start, bytes.length - start)).toString();
+        } catch (CharacterCodingException e) {
+            text = new String(bytes, start, bytes.length - start, ansi);
+        }
+        return new BufferedReader(new StringReader(text)).lines().collect(Collectors.toList());
+    }
+
+    /** The default charset is the ANSI code page up to Java 17 and UTF-8 from Java 18. */
+    private static Charset ansiCharset() {
+        Charset charset = Charset.defaultCharset();
+        try {
+            return charset.equals(StandardCharsets.UTF_8) ? Charset.forName(System.getProperty("sun.jnu.encoding")) : charset;
+        } catch (IllegalArgumentException e) {
+            return charset;
+        }
+    }
+
+    /**
+     * Runs a prelaunch.txt line and returns its exit code.
+     *
+     * ATLauncher waits until every process has closed the output pipe it gave us. A program that the line leaves
+     * running with `start` would inherit that pipe, so it gets a pipe of ours instead.
+     */
+    static int runPrelaunchLine(String line, File directory) throws IOException, InterruptedException {
+        ProcessBuilder pb = prelaunchLineProcess(line);
+        pb.directory(directory);
+        pb.inheritIO();
+        boolean relay = isStandardOutputPipe();
+        if (relay) {
+            pb.redirectOutput(ProcessBuilder.Redirect.PIPE);
+            pb.redirectError(ProcessBuilder.Redirect.PIPE);
+        }
+
+        Process p = pb.start();
+        if (!relay) {
+            return p.waitFor();
+        }
+        Thread output = relayOutput(p.getInputStream(), System.out);
+        Thread errors = relayOutput(p.getErrorStream(), System.err);
+        int exit = p.waitFor();
+        // These end at once unless a program is still running.
+        output.join(250);
+        errors.join(250);
+        return exit;
+    }
+
+    private static boolean isStandardOutputPipe() {
+        WindowsNative.Kernel32Ex kernel32 = WindowsNative.Kernel32Ex.INSTANCE;
+        WinNT.HANDLE handle = kernel32.GetStdHandle(WindowsNative.STD_OUTPUT_HANDLE);
+        return handle != null && kernel32.GetFileType(handle) == WindowsNative.FILE_TYPE_PIPE;
+    }
+
+    private static Thread relayOutput(InputStream in, java.io.PrintStream out) {
+        Thread thread = new Thread(() -> {
+            byte[] buffer = new byte[4096];
+            try {
+                int n;
+                while ((n = in.read(buffer)) >= 0) {
+                    out.write(buffer, 0, n);
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+            }
+        }, "EasyInject-prelaunch-output");
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    private static WatcherTurn takeWatcherTurn() {
+        return WatcherTurn.take(PROJECT_NAME + "|"
+            + normalizePathForCompare(String.valueOf(resolveInstanceRootDir())).toLowerCase(java.util.Locale.ROOT));
+    }
+
+    /** A watcher that waits for the game has the JAR open, and needs a moment to exit after takeWatcherTurn. */
+    static void copyWithRetry(Path from, Path to) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING);
+                return;
+            } catch (IOException e) {
+                if (attempt == 20) throw e;
+                sleep(250);
             }
         }
+    }
+
+    /** Same form as the native installer. With /S, cmd removes only the outer quotes added here. */
+    static ProcessBuilder prelaunchLineProcess(String line) {
+        return new ProcessBuilder("cmd.exe", "/D", "/S", "/C", "\"" + line + "\"");
     }
 
     /**
      * Resolve the instance root directory (where instance.cfg / instance.json typically lives).
      *
-     * - If the JAR is inside minecraft/.minecraft, the instance root is the parent folder.
-     * - Otherwise, the instance root is the JAR's folder.
+     * - The instance that the JAR's folder belongs to (see instanceRootFor).
      * - Falls back to the current working directory.
      */
     private static File resolveInstanceRootDir() {
@@ -3909,12 +3831,8 @@ public class Main {
                 File jarFile = new File(jarPath);
                 File jarDir = jarFile.getParentFile();
                 if (jarDir != null) {
-                    File instanceRoot = jarDir;
-                    String dirName = jarDir.getName().toLowerCase();
-                    if (dirName.equals("minecraft") || dirName.equals(".minecraft")) {
-                        instanceRoot = jarDir.getParentFile();
-                    }
-                    if (instanceRoot != null && instanceRoot.isDirectory()) {
+                    File instanceRoot = instanceRootFor(jarDir);
+                    if (instanceRoot.isDirectory()) {
                         return instanceRoot;
                     }
                 }
@@ -3927,14 +3845,7 @@ public class Main {
         try {
             File wd = new File(System.getProperty("user.dir"));
             if (wd.isDirectory()) {
-                String dirName = wd.getName().toLowerCase();
-                if (dirName.equals("minecraft") || dirName.equals(".minecraft")) {
-                    File parent = wd.getParentFile();
-                    if (parent != null && parent.isDirectory()) {
-                        return parent;
-                    }
-                }
-                return wd;
+                return instanceRootFor(wd);
             }
         } catch (Throwable ignored) {
             // ignore
@@ -3948,7 +3859,7 @@ public class Main {
      * Detects the target Minecraft process by matching working directory
      * to the instance directory where our JAR is located.
      */
-    private static int runWatcherMode() {
+    private static int runWatcherMode(ProcessUtils.ProcessIdentity launcher) {
         // Initialize file logging
         initLogging();
 
@@ -3970,25 +3881,17 @@ public class Main {
                 File jarFile = new File(jarPath);
                 File jarDir = jarFile.getParentFile();
             
-                // Determine the instance root: if JAR is in minecraft/.minecraft, go up one level
-                File instanceRoot = jarDir;
-                if (jarDir != null) {
-                    String dirName = jarDir.getName().toLowerCase();
-                    if (dirName.equals("minecraft") || dirName.equals(".minecraft")) {
-                        instanceRoot = jarDir.getParentFile();
-                    }
-                }
-            
                 // Add the instance root and both possible subfolders as valid targets
-                if (instanceRoot != null) {
-                    targetDirs.add(normalizePathForCompare(instanceRoot.getAbsolutePath()));
+                if (jarDir != null) {
+                    File instanceRoot = instanceRootFor(jarDir);
+                    addTargetDirectory(targetDirs, instanceRoot);
                     File mcDir = new File(instanceRoot, "minecraft");
                     if (mcDir.isDirectory()) {
-                        targetDirs.add(normalizePathForCompare(mcDir.getAbsolutePath()));
+                        addTargetDirectory(targetDirs, mcDir);
                     }
                     File dotMcDir = new File(instanceRoot, ".minecraft");
                     if (dotMcDir.isDirectory()) {
-                        targetDirs.add(normalizePathForCompare(dotMcDir.getAbsolutePath()));
+                        addTargetDirectory(targetDirs, dotMcDir);
                     }
                 }
             } catch (Exception e) {
@@ -4033,6 +3936,7 @@ public class Main {
             int ourParentPid = ProcessUtils.getParentProcessId(ourPid);
             log("[" + PROJECT_NAME + "] Our PID: " + ourPid);
             log("[" + PROJECT_NAME + "] Parent PID: " + ourParentPid);
+            log("[" + PROJECT_NAME + "] Launcher PID: " + (launcher != null ? String.valueOf(launcher.processId) : "unknown"));
 
             // Poll for a Java process whose working directory matches one of
             // our target directories. Do not wait for a visible window after
@@ -4040,29 +3944,53 @@ public class Main {
             // which is too late for an injected implicit layer to participate
             // in the application's device dispatch chain.
             long startTime = System.currentTimeMillis();
-            long timeoutMs = TIMEOUT_SECONDS * 1000L;
+            WatcherTurn turn = takeWatcherTurn();
             int javaProcessId = 0;
-            String targetProcessCmdLine = "";
             Set<Integer> checkedPids = new java.util.HashSet<Integer>(); // PIDs whose cwd doesn't match
 
             int pollCount = 0;
+            Set<Integer> previousPids = null;
 
             while (javaProcessId == 0) {
+                if (turn.isOver()) {
+                    log("[" + PROJECT_NAME + "] Stopped by a newer launch or the installer");
+                    closeLogging();
+                    return 1;
+                }
+
                 List<ProcessUtils.ProcessInfo> currentProcs = ProcessUtils.findJavaLeafProcesses();
-                log("[" + PROJECT_NAME + "] Poll #" + (pollCount + 1) + ": found " + currentProcs.size() + " Java leaf process(es)");
+                Set<Integer> currentPids = new java.util.HashSet<Integer>();
+                for (ProcessUtils.ProcessInfo proc : currentProcs) {
+                    currentPids.add(proc.processId);
+                }
+                // The wait can last long enough for the game to be given the ID of a process checked earlier.
+                checkedPids.retainAll(currentPids);
+                // Polls that find nothing new are not logged, or a long download would fill the log.
+                boolean logPoll = !currentPids.equals(previousPids);
+                previousPids = currentPids;
+                if (logPoll) {
+                    log("[" + PROJECT_NAME + "] Poll #" + (pollCount + 1) + ": found " + currentProcs.size() + " Java leaf process(es)");
+                }
 
                 for (ProcessUtils.ProcessInfo proc : currentProcs) {
-                    log("[" + PROJECT_NAME + "] Inspecting PID " + proc.processId + " (" + proc.exeName + ")");
+                    if (logPoll) {
+                        log("[" + PROJECT_NAME + "] Inspecting PID " + proc.processId + " (" + proc.exeName + ")");
+                    }
 
                     // Skip ourselves
                     if (proc.processId == ourPid) {
-                        log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (this watcher process)");
+                        if (logPoll) {
+                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (this watcher process)");
+                        }
                         continue;
                     }
 
-                    // Skip launcher parent process
-                    if (ourParentPid != 0 && proc.processId == ourParentPid) {
-                        log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (launcher parent process)");
+                    // Skip launcher parent process. It has usually exited by now, so the game may have been
+                    // given its process ID.
+                    if (ourParentPid != 0 && proc.processId == ourParentPid && ProcessUtils.isChildOf(ourPid, ourParentPid)) {
+                        if (logPoll) {
+                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (launcher parent process)");
+                        }
                         continue;
                     }
 
@@ -4070,17 +3998,23 @@ public class Main {
 
                     // Skip PIDs we've already verified don't match
                     if (checkedPids.contains(proc.processId)) {
-                        log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (already checked and not a target)");
+                        if (logPoll) {
+                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (already checked and not a target)");
+                        }
                         continue;
                     }
 
                     // Check working directory for this process
                     String procCwd = ProcessUtils.getProcessWorkingDirectory(proc.processId);
-                    log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(raw)='" + procCwd + "'");
+                    if (logPoll) {
+                        log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(raw)='" + procCwd + "'");
+                    }
 
                     String normalizedProcCwd = normalizePathForCompare(procCwd);
-                    log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(normalized)='" + normalizedProcCwd + "'");
-                    if (!normalizedProcCwd.isEmpty() && targetDirs.contains(normalizedProcCwd)) {
+                    if (logPoll) {
+                        log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(normalized)='" + normalizedProcCwd + "'");
+                    }
+                    if (!normalizedProcCwd.isEmpty() && isTargetDirectory(targetDirs, procCwd)) {
                         String procInstId = ProcessUtils.getProcessEnvVar(proc.processId, "INST_ID");
                         boolean instIdMismatch = !thisInstId.isEmpty() && !procInstId.isEmpty() && !thisInstId.equals(procInstId);
                         if (instIdMismatch) {
@@ -4098,8 +4032,10 @@ public class Main {
                         ProcessUtils.JavaExecutableKind executableKind =
                             ProcessUtils.classifyJavaExecutable(proc.processId);
                         if (executableKind == ProcessUtils.JavaExecutableKind.WRAPPER) {
-                            log("[" + PROJECT_NAME + "] PID " + proc.processId +
-                                " deferred (Java launcher shim; waiting for its JVM child)");
+                            if (logPoll) {
+                                log("[" + PROJECT_NAME + "] PID " + proc.processId +
+                                    " deferred (Java launcher shim; waiting for its JVM child)");
+                            }
                             continue;
                         }
                         if (executableKind == ProcessUtils.JavaExecutableKind.UNKNOWN) {
@@ -4109,7 +4045,6 @@ public class Main {
 
                         log("[" + PROJECT_NAME + "] Found matching process: PID " + proc.processId + " (" + proc.exeName + ") with cwd=" + procCwd);
                         javaProcessId = proc.processId;
-                        targetProcessCmdLine = procCmdLine;
                         break;
                     } else if (!normalizedProcCwd.isEmpty()) {
                         // Working directory doesn't match - remember we checked it
@@ -4137,11 +4072,10 @@ public class Main {
                     log("[" + PROJECT_NAME + "] PID " + javaProcessId +
                         " spawned a child before injection; rescanning for the real JVM");
                     javaProcessId = 0;
-                    targetProcessCmdLine = "";
                     checkedPids.clear();
                 }
 
-                if (System.currentTimeMillis() - startTime > timeoutMs) {
+                if (!shouldKeepWaiting(System.currentTimeMillis() - startTime, launcher)) {
                     log("[" + PROJECT_NAME + "] Timeout waiting for Java process in instance directories");
                     log("[" + PROJECT_NAME + "] Checked " + checkedPids.size() + " processes, none matched");
                     closeLogging();
@@ -4152,9 +4086,7 @@ public class Main {
             }
 
             log("[" + PROJECT_NAME + "] Target identified; injecting immediately without waiting for a window.");
-            if (targetProcessCmdLine != null && !targetProcessCmdLine.trim().isEmpty()) {
-                log("[" + PROJECT_NAME + "] Target command line: " + targetProcessCmdLine);
-            }
+            // Never log the target's command line: it can contain the player's access token.
 
             // Inject logger DLL first
             int successCount = 0;
@@ -4200,6 +4132,31 @@ public class Main {
         }
     }
 
+    // The launcher and Java can name one folder differently when a junction or symlink leads to it.
+    static void addTargetDirectory(Set<String> targetDirs, File dir) {
+        targetDirs.add(normalizePathForCompare(dir.getAbsolutePath()));
+        targetDirs.add(realPathForCompare(dir.getAbsolutePath()));
+    }
+
+    static boolean isTargetDirectory(Set<String> targetDirs, String dir) {
+        return targetDirs.contains(normalizePathForCompare(dir)) || targetDirs.contains(realPathForCompare(dir));
+    }
+
+    private static String realPathForCompare(String path) {
+        try {
+            return normalizePathForCompare(new File(path.trim()).toPath().toRealPath().toString());
+        } catch (IOException | RuntimeException e) {
+            return normalizePathForCompare(path);
+        }
+    }
+
+    static boolean shouldKeepWaiting(long elapsedMs, ProcessUtils.ProcessIdentity launcher) {
+        if (elapsedMs <= TIMEOUT_SECONDS * 1000L) {
+            return true;
+        }
+        return elapsedMs <= LAUNCHER_TIMEOUT_SECONDS * 1000L && launcher != null && launcher.isRunning();
+    }
+
     private static void logThrowable(Throwable t) {
         if (t == null) {
             return;
@@ -4223,7 +4180,7 @@ public class Main {
      * Extract all embedded DLLs from the JAR's dlls/ resource folder.
      */
     private static List<Path> extractEmbeddedDlls() {
-        List<Path> extractedDlls = new ArrayList<Path>();
+        Map<String, byte[]> payloads = new LinkedHashMap<String, byte[]>();
         File dllDir = getEmbeddedDllExtractDir();
 
         try {
@@ -4262,26 +4219,11 @@ public class Main {
                             continue;
                         }
                         
-                        File outFile = new File(dllDir, installedPayloadName(dllName));
                         InputStream in = jar.getInputStream(entry);
                         try {
-                            OutputStream out = new FileOutputStream(outFile);
-                            try {
-                                byte[] buffer = new byte[8192];
-                                int bytesRead;
-                                while ((bytesRead = in.read(buffer)) != -1) {
-                                    out.write(buffer, 0, bytesRead);
-                                }
-                            } finally {
-                                out.close();
-                            }
+                            payloads.put(installedPayloadName(dllName), readFully(in));
                         } finally {
                             in.close();
-                        }
-                        
-                        System.out.println("[" + PROJECT_NAME + "] Extracted: " + outFile.getName());
-                        if (dllName.toLowerCase().endsWith(".dll")) {
-                            extractedDlls.add(outFile.toPath());
                         }
                     }
                 }
@@ -4289,11 +4231,35 @@ public class Main {
                 jar.close();
             }
         } catch (Exception e) {
-            System.err.println("[" + PROJECT_NAME + "] Error extracting DLLs: " + e.getMessage());
-            e.printStackTrace();
+            log("[" + PROJECT_NAME + "] Error reading embedded DLLs: " + e);
         }
 
-        return extractedDlls;
+        return installPayloads(dllDir, payloads);
+    }
+
+    private static List<Path> installPayloads(File dllDir, Map<String, byte[]> payloads) {
+        List<Path> dlls = new ArrayList<Path>();
+        PayloadInstaller.Result result = PayloadInstaller.install(dllDir.toPath(), payloads);
+        for (String error : result.errors) {
+            log("[" + PROJECT_NAME + "] " + error);
+        }
+        log("[" + PROJECT_NAME + "] Using payload files in: " + result.directory);
+        for (Path path : result.installed) {
+            if (path.getFileName().toString().toLowerCase().endsWith(".dll")) {
+                dlls.add(path);
+            }
+        }
+        return dlls;
+    }
+
+    private static byte[] readFully(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int bytesRead;
+        while ((bytesRead = in.read(buffer)) != -1) {
+            out.write(buffer, 0, bytesRead);
+        }
+        return out.toByteArray();
     }
 
     /**
@@ -4330,7 +4296,7 @@ public class Main {
      * Extract DLLs from classpath (when not running from JAR).
      */
     private static List<Path> extractDllsFromClasspath(File dllDir) {
-        List<Path> extractedDlls = new ArrayList<Path>();
+        Map<String, byte[]> payloads = new LinkedHashMap<String, byte[]>();
         
         // Try to get DLLs from classpath
         String[] knownDlls = { LOGGER_DLL_NAME, "Toolscreen_" + PAYLOAD_ARCH + ".dll" };
@@ -4339,27 +4305,18 @@ public class Main {
             InputStream in = Main.class.getResourceAsStream("/" + DLL_RESOURCE_PATH + dllName);
             if (in != null) {
                 try {
-                    File outFile = new File(dllDir, installedPayloadName(dllName));
-                    OutputStream out = new FileOutputStream(outFile);
                     try {
-                        byte[] buffer = new byte[8192];
-                        int bytesRead;
-                        while ((bytesRead = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, bytesRead);
-                        }
+                        payloads.put(installedPayloadName(dllName), readFully(in));
                     } finally {
-                        out.close();
+                        in.close();
                     }
-                    in.close();
-                    extractedDlls.add(outFile.toPath());
-                    System.out.println("[" + PROJECT_NAME + "] Extracted from classpath: " + outFile.getName());
                 } catch (IOException e) {
-                    System.err.println("[" + PROJECT_NAME + "] Error extracting " + dllName + ": " + e.getMessage());
+                    log("[" + PROJECT_NAME + "] Error reading " + dllName + ": " + e);
                 }
             }
         }
         
-        return extractedDlls;
+        return installPayloads(dllDir, payloads);
     }
 
     private static String getJarPath() throws URISyntaxException {
@@ -4440,14 +4397,22 @@ public class Main {
         return p;
     }
 
-    private static boolean isLikelyMinecraftCommandLine(String commandLine) {
+    static boolean isLikelyMinecraftCommandLine(String commandLine) {
         if (commandLine == null || commandLine.trim().isEmpty()) {
             return false;
         }
 
-        String lower = commandLine.toLowerCase();
+        String lower = commandLine.toLowerCase(java.util.Locale.ROOT);
         for (String entry : MINECRAFT_COMMAND_LINE_MARKERS) {
             if (lower.contains(entry)) return true;
+        }
+        // Forge and NeoForge changed their main classes several times. Their installers and servers use the same
+        // packages, but only the game client gets an access token.
+        List<String> args = Arrays.asList(Shell32Util.CommandLineToArgv(lower));
+        for (String arg : args) {
+            if (arg.startsWith("net.minecraftforge.") || arg.startsWith("net.neoforged.")) {
+                return args.contains("--accesstoken");
+            }
         }
         return false;
     }
@@ -4474,15 +4439,18 @@ public class Main {
         }
     }
 
+    /** injector.log is in the instance root, which is the parent of a minecraft/.minecraft working directory. */
+    static File injectorLogFile(String workingDirectory) {
+        return new File(instanceRootFor(new File(workingDirectory)), LOG_FILE);
+    }
+
     /**
      * Initialize file logging for watcher mode.
      */
     private static void initLogging() {
         try {
             String cwd = System.getProperty("user.dir");
-            File workingDir = new File(cwd);
-            File logDir = workingDir.getParentFile() != null ? workingDir.getParentFile() : workingDir;
-            File logFile = new File(logDir, LOG_FILE);
+            File logFile = injectorLogFile(cwd);
             // Append so that launcher/pre-launch logs written earlier in this run are preserved.
             // (The launcher truncates the file once at startup.)
             logWriter = new PrintWriter(new FileWriter(logFile, true));
@@ -4504,9 +4472,7 @@ public class Main {
             String cwd = System.getProperty("user.dir");
             File workingDir = new File(cwd);
 
-            // injector.log lives next to the instance root (parent of minecraft/.minecraft when applicable).
-            File logDir = workingDir.getParentFile() != null ? workingDir.getParentFile() : workingDir;
-            File injectorLog = new File(logDir, LOG_FILE);
+            File injectorLog = injectorLogFile(cwd);
 
             // watcher-stdio.log is in the working directory we launch the watcher from.
             File watcherStdioLog = new File(workingDir, "watcher-stdio.log");
@@ -4570,11 +4536,7 @@ public class Main {
 
         // Append to injector.log (best-effort).
         try {
-            String cwd = System.getProperty("user.dir");
-            File workingDir = new File(cwd);
-            File logDir = workingDir.getParentFile() != null ? workingDir.getParentFile() : workingDir;
-            File logFile = new File(logDir, LOG_FILE);
-            FileWriter fw = new FileWriter(logFile, true);
+            FileWriter fw = new FileWriter(injectorLogFile(System.getProperty("user.dir")), true);
             try {
                 fw.write(line + System.lineSeparator());
             } finally {

@@ -7,7 +7,15 @@ final class AtLauncherSupport {
     private static final java.util.regex.Pattern AT_LAUNCHER_MAIN_CLASS =
         java.util.regex.Pattern.compile("(?:^|[\\s=])com\\.atlauncher\\.App(?:$|\\s)");
 
+    private static final java.util.regex.Pattern AT_LAUNCHER_JAR = java.util.regex.Pattern.compile(
+        "(?i)(?:^|\\s)-jar\\s+(?:\"(?:[^\"]*[\\\\/])?ATLauncher\\.jar\"|(?:[^\\s\"]*[\\\\/])?ATLauncher\\.jar)(?:$|\\s)");
+
     private AtLauncherSupport() {}
+
+    static boolean isAtLauncherCommand(String command) {
+        return command != null
+            && (AT_LAUNCHER_MAIN_CLASS.matcher(command).find() || AT_LAUNCHER_JAR.matcher(command).find());
+    }
 
     static boolean isRunning() {
         try {
@@ -16,8 +24,7 @@ final class AtLauncherSupport {
                 "java.exe"
             );
             for (ProcessUtils.ProcessInfo proc : javaProcs) {
-                String cmd = ProcessUtils.getProcessCommandLine(proc.processId);
-                if (cmd != null && AT_LAUNCHER_MAIN_CLASS.matcher(cmd).find()) {
+                if (isAtLauncherCommand(ProcessUtils.getProcessCommandLine(proc.processId))) {
                     return true;
                 }
             }
@@ -28,16 +35,17 @@ final class AtLauncherSupport {
         return false;
     }
 
-    static boolean ensureClosedInteractive() {
+    /** The action is the label of the button that continues: Install or Uninstall. */
+    static boolean ensureClosedInteractive(String action) {
         while (isRunning()) {
-            if (promptCloseDialog() != javax.swing.JOptionPane.OK_OPTION) {
+            if (promptCloseDialog(action) != javax.swing.JOptionPane.OK_OPTION) {
                 return false;
             }
         }
         return true;
     }
 
-    private static int promptCloseDialog() {
+    private static int promptCloseDialog(String action) {
         try {
             Main.applyDarkTheme();
 
@@ -54,7 +62,7 @@ final class AtLauncherSupport {
             javax.swing.JLabel subtext = new javax.swing.JLabel(
                 "<html><body style='color:#ccc; text-align:left;'>"
                     + "ATLauncher must be closed before this instance config can be edited.<br/><br/>"
-                    + "Close ATLauncher, then click <b>Install</b>."
+                    + "Close ATLauncher, then click <b>" + action + "</b>."
                     + "</body></html>");
             subtext.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
 
@@ -62,7 +70,7 @@ final class AtLauncherSupport {
             panel.add(javax.swing.Box.createVerticalStrut(8));
             panel.add(subtext);
 
-            Object[] options = new Object[] { "Install", "Cancel" };
+            Object[] options = new Object[] { action, "Cancel" };
 
             return javax.swing.JOptionPane.showOptionDialog(
                 null,

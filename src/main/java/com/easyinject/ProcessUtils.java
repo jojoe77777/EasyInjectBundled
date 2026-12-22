@@ -3,12 +3,16 @@ package com.easyinject;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
 import com.sun.jna.platform.win32.Kernel32;
+import com.sun.jna.platform.win32.WinBase;
+import com.sun.jna.platform.win32.WinBase.FILETIME;
 import com.sun.jna.platform.win32.WinDef.*;
 import com.sun.jna.platform.win32.WinNT.*;
 import com.sun.jna.ptr.IntByReference;
 
 import java.io.File;
 import java.util.*;
+import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -155,57 +159,193 @@ public class ProcessUtils {
     }
 
     /**
-     * Find Java processes (java.exe/javaw.exe) that do NOT have child processes.
-     *
-     * This is computed from a single Toolhelp process snapshot by:
-     * 1) collecting all candidate Java PIDs
-     * 2) collecting parent PIDs for non-ignorable child processes
-     * 3) returning only Java PIDs not present in that parent PID set
-     *
-     * We intentionally ignore conhost.exe children
-     * because java.exe often owns one of those even when it is the actual Minecraft JVM.
+     * One row of a process snapshot.
      */
-    public static List<ProcessInfo> findJavaLeafProcesses() {
-        List<ProcessInfo> javaProcesses = new ArrayList<ProcessInfo>();
-        Set<Integer> parents = new HashSet<Integer>();
+    static final class ProcessEntry {
+        final int processId;
+        final int parentProcessId;
+        final String exeName;
 
+        ProcessEntry(int processId, int parentProcessId, String exeName) {
+            this.processId = processId;
+            this.parentProcessId = parentProcessId;
+            this.exeName = exeName;
+        }
+    }
+
+    private static List<ProcessEntry> snapshotProcesses() {
+        List<ProcessEntry> processes = new ArrayList<ProcessEntry>();
         HANDLE snapshot = kernel32Ex.CreateToolhelp32Snapshot(WindowsNative.TH32CS_SNAPPROCESS, 0);
         if (snapshot == null || snapshot.equals(INVALID_HANDLE_VALUE)) {
-            return javaProcesses;
+            return processes;
         }
 
         try {
             WindowsNative.PROCESSENTRY32.ByReference pe32 = new WindowsNative.PROCESSENTRY32.ByReference();
-
             if (kernel32Ex.Process32First(snapshot, pe32)) {
                 do {
-                    int ppid = pe32.th32ParentProcessID;
-                    String exeName = pe32.getExeFile();
-                    if (ppid > 0 && !isIgnorableJavaChildProcess(exeName)) {
-                        parents.add(ppid);
-                    }
-
-                    if (exeName != null && (exeName.equalsIgnoreCase("java.exe") || exeName.equalsIgnoreCase("javaw.exe"))) {
-                        javaProcesses.add(new ProcessInfo(pe32.th32ProcessID, exeName));
-                    }
+                    processes.add(new ProcessEntry(pe32.th32ProcessID, pe32.th32ParentProcessID, pe32.getExeFile()));
                 } while (kernel32Ex.Process32Next(snapshot, pe32));
             }
         } finally {
             kernel32Ex.CloseHandle(snapshot);
         }
+        return processes;
+    }
 
-        if (javaProcesses.isEmpty() || parents.isEmpty()) {
-            // If there are no Java processes (or we couldn't build the parent set), return what we have.
-            return javaProcesses;
+    /**
+     * When a process started, as a Windows FILETIME, or null if it has exited or cannot be opened.
+     */
+    static Long getProcessCreationTime(int processId) {
+        HANDLE hProcess = kernel32Ex.OpenProcess(WindowsNative.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (hProcess == null) {
+            return null;
         }
 
+        try {
+            FILETIME created = new FILETIME();
+            if (!kernel32.GetProcessTimes(hProcess, created, new FILETIME(), new FILETIME(), new FILETIME())) {
+                return null;
+            }
+            return ((long) created.dwHighDateTime << 32) | (created.dwLowDateTime & 0xFFFFFFFFL);
+        } finally {
+            kernel32Ex.CloseHandle(hProcess);
+        }
+    }
+
+    /** A process that can still be told apart after Windows reuses its ID. */
+    static final class ProcessIdentity {
+        final int processId;
+        private final long creationTime;
+
+        ProcessIdentity(int processId, long creationTime) {
+            this.processId = processId;
+            this.creationTime = creationTime;
+        }
+
+        /** Reads what toString() wrote; null if there is nothing usable. */
+        static ProcessIdentity parse(String text) {
+            try {
+                String[] parts = text.split(":");
+                return new ProcessIdentity(Integer.parseInt(parts[0]), Long.parseLong(parts[1]));
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }
+
+        @Override
+        public String toString() {
+            return processId + ":" + creationTime;
+        }
+
+        boolean isRunning() {
+            HANDLE hProcess = kernel32Ex.OpenProcess(WindowsNative.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+            if (hProcess == null) {
+                return false;
+            }
+
+            try {
+                // An exited process can still be opened while something else holds a handle to it.
+                IntByReference exitCode = new IntByReference();
+                Long created = getProcessCreationTime(processId);
+                return created != null && created == creationTime
+                    && kernel32.GetExitCodeProcess(hProcess, exitCode) && exitCode.getValue() == WinBase.STILL_ACTIVE;
+            } finally {
+                kernel32Ex.CloseHandle(hProcess);
+            }
+        }
+    }
+
+    /**
+     * The launcher that ran this pre-launch command, or null if it is not known.
+     *
+     * A cmd.exe or Java shim in between exits together with this process, so it does not count.
+     */
+    static ProcessIdentity findLauncher() {
+        try {
+            return findLauncher(snapshotProcesses(), getCurrentProcessId(), ProcessUtils::getProcessCreationTime,
+                process -> process.exeName.equalsIgnoreCase("cmd.exe") || (isJavaExecutable(process.exeName)
+                    && classifyJavaExecutable(process.processId) == JavaExecutableKind.WRAPPER));
+        } catch (LinkageError | RuntimeException e) {
+            return null; // The watcher then uses its shorter limit.
+        }
+    }
+
+    static ProcessIdentity findLauncher(List<ProcessEntry> processes, int processId, IntFunction<Long> creationTime,
+                                        Predicate<ProcessEntry> isIntermediate) {
+        Map<Integer, ProcessEntry> byId = new HashMap<Integer, ProcessEntry>();
+        for (ProcessEntry process : processes) {
+            byId.put(process.processId, process);
+        }
+
+        ProcessEntry child = byId.get(processId);
+        for (int depth = 0; child != null && depth < 8; depth++) {
+            ProcessEntry parent = byId.get(child.parentProcessId);
+            Long parentTime = parent == null ? null : creationTime.apply(parent.processId);
+            if (parentTime == null || !isChildOf(child.processId, parent.processId, creationTime)) {
+                return null;
+            }
+            if (!isIntermediate.test(parent)) {
+                return new ProcessIdentity(parent.processId, parentTime);
+            }
+            child = parent;
+        }
+        return null;
+    }
+
+    /**
+     * Whether a process that names another as its parent was really started by it.
+     *
+     * Windows keeps a process's parent ID after the parent exits and then reuses that ID, so a new game can
+     * look like the parent of an old, unrelated process. A real child never starts before its parent. A child
+     * whose start time cannot be read has exited or belongs to another user, so the game did not start it.
+     */
+    static boolean isChildOf(int childId, int parentId, IntFunction<Long> creationTime) {
+        Long childTime = creationTime.apply(childId);
+        if (childTime == null) {
+            return false;
+        }
+        Long parentTime = creationTime.apply(parentId);
+        return parentTime == null || childTime >= parentTime;
+    }
+
+    public static boolean isChildOf(int childId, int parentId) {
+        return isChildOf(childId, parentId, ProcessUtils::getProcessCreationTime);
+    }
+
+    private static boolean isJavaExecutable(String exeName) {
+        return exeName != null && (exeName.equalsIgnoreCase("java.exe") || exeName.equalsIgnoreCase("javaw.exe"));
+    }
+
+    /**
+     * We intentionally ignore conhost.exe children
+     * because java.exe often owns one of those even when it is the actual Minecraft JVM.
+     */
+    private static boolean hasChild(List<ProcessEntry> processes, int parentId, IntFunction<Long> creationTime) {
+        for (ProcessEntry process : processes) {
+            if (process.parentProcessId == parentId && !isIgnorableJavaChildProcess(process.exeName)
+                && isChildOf(process.processId, parentId, creationTime)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static List<ProcessInfo> findJavaLeafProcesses(List<ProcessEntry> processes, IntFunction<Long> creationTime) {
         List<ProcessInfo> leaf = new ArrayList<ProcessInfo>();
-        for (ProcessInfo p : javaProcesses) {
-            if (!parents.contains(p.processId)) {
-                leaf.add(p);
+        for (ProcessEntry process : processes) {
+            if (isJavaExecutable(process.exeName) && !hasChild(processes, process.processId, creationTime)) {
+                leaf.add(new ProcessInfo(process.processId, process.exeName));
             }
         }
         return leaf;
+    }
+
+    /**
+     * Find Java processes (java.exe/javaw.exe) that do NOT have child processes, from a single process snapshot.
+     */
+    public static List<ProcessInfo> findJavaLeafProcesses() {
+        return findJavaLeafProcesses(snapshotProcesses(), ProcessUtils::getProcessCreationTime);
     }
 
     /**
@@ -215,46 +355,12 @@ public class ProcessUtils {
      * used to revalidate a previously-selected target PID.
      */
     public static boolean isJavaLeafProcess(int processId) {
-        if (processId <= 0) {
-            return false;
-        }
-
-        Set<Integer> parents = new HashSet<Integer>();
-        boolean foundTarget = false;
-        boolean targetIsJava = false;
-
-        HANDLE snapshot = kernel32Ex.CreateToolhelp32Snapshot(WindowsNative.TH32CS_SNAPPROCESS, 0);
-        if (snapshot == null || snapshot.equals(INVALID_HANDLE_VALUE)) {
-            return false;
-        }
-
-        try {
-            WindowsNative.PROCESSENTRY32.ByReference pe32 = new WindowsNative.PROCESSENTRY32.ByReference();
-
-            if (kernel32Ex.Process32First(snapshot, pe32)) {
-                do {
-                    int pid = pe32.th32ProcessID;
-                    int ppid = pe32.th32ParentProcessID;
-                    String exeName = pe32.getExeFile();
-                    if (ppid > 0 && !isIgnorableJavaChildProcess(exeName)) {
-                        parents.add(ppid);
-                    }
-
-                    if (pid == processId) {
-                        foundTarget = true;
-                        targetIsJava = exeName != null && (exeName.equalsIgnoreCase("java.exe") || exeName.equalsIgnoreCase("javaw.exe"));
-                    }
-                } while (kernel32Ex.Process32Next(snapshot, pe32));
+        for (ProcessInfo process : findJavaLeafProcesses()) {
+            if (process.processId == processId) {
+                return true;
             }
-        } finally {
-            kernel32Ex.CloseHandle(snapshot);
         }
-
-        if (!foundTarget || !targetIsJava) {
-            return false;
-        }
-
-        return !parents.contains(processId);
+        return false;
     }
 
     /**
@@ -299,6 +405,17 @@ public class ProcessUtils {
         }
 
         return matches;
+    }
+
+    /** A failed snapshot counts as running: it cannot establish that it is safe to overwrite settings. */
+    static boolean isImageRunning(String imageName) {
+        List<ProcessEntry> processes = snapshotProcesses();
+        for (ProcessEntry process : processes) {
+            if (imageName.equalsIgnoreCase(process.exeName)) {
+                return true;
+            }
+        }
+        return processes.isEmpty();
     }
 
     /**
@@ -829,7 +946,7 @@ public class ProcessUtils {
             }
             
             // Skip our parent process (the launcher that spawned us)
-            if (proc.processId == ourParentPid) {
+            if (proc.processId == ourParentPid && isChildOf(ourPid, ourParentPid)) {
                 System.out.println("[ProcessUtils]     -> Skipping (this is our parent launcher)");
                 continue;
             }
@@ -848,7 +965,7 @@ public class ProcessUtils {
         // that isn't us or our parent (fallback for when we can't read remote env vars)
         System.out.println("[ProcessUtils] No INST_ID match found, using fallback...");
         for (ProcessInfo proc : javaProcs) {
-            if (proc.processId != ourPid && proc.processId != ourParentPid) {
+            if (proc.processId != ourPid && !(proc.processId == ourParentPid && isChildOf(ourPid, ourParentPid))) {
                 System.out.println("[ProcessUtils] Fallback: Using PID " + proc.processId);
                 return proc.processId;
             }

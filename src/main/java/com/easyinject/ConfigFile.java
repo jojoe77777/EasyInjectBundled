@@ -16,9 +16,13 @@ final class ConfigFile {
     }
 
     static void write(Path path, String text) throws IOException {
+        write(path, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static void write(Path path, byte[] data) throws IOException {
         Path temporary = Files.createTempFile(path.toAbsolutePath().getParent(), ".easyinject-", ".tmp");
         try {
-            Files.write(temporary, text.getBytes(StandardCharsets.UTF_8));
+            Files.write(temporary, data);
             try {
                 Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             } catch (AtomicMoveNotSupportedException e) {

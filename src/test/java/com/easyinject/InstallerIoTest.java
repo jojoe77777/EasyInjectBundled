@@ -51,6 +51,38 @@ class InstallerIoTest {
         assertEquals(noHook, InstanceJson.parse(InstanceJson.update(noHook, "")));
     }
 
+    @Test void modrinthHookSurvivesAMovedAppDirectory() {
+        java.io.File jar = temp.resolve("minecraft/Toolscreen.jar").toFile();
+        assertEquals("\"$INST_JAVA\" -jar \"$INST_DIR/minecraft/Toolscreen.jar\" --prelaunch",
+            Main.modrinthWrapperCommand(jar, "minecraft/Toolscreen.jar", true));
+        String absolute = Main.modrinthWrapperCommand(jar, "minecraft/Toolscreen.jar", false);
+        assertTrue(absolute.contains(jar.getAbsolutePath()) && !absolute.contains("$INST"), absolute);
+    }
+
+    @Test void onlyNewerModrinthDatabasesProveThatHookVariablesAreExpanded() throws Exception {
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+             java.sql.Statement st = conn.createStatement()) {
+            assertFalse(Main.modrinthExpandsHookVariables(conn));
+            st.execute("CREATE TABLE _sqlx_migrations(version BIGINT PRIMARY KEY)");
+            st.execute("INSERT INTO _sqlx_migrations VALUES(20260611120000),(20260723120000)"); // 0.17.3
+            assertFalse(Main.modrinthExpandsHookVariables(conn));
+            st.execute("INSERT INTO _sqlx_migrations VALUES(20260805120000)"); // 0.18.0
+            assertTrue(Main.modrinthExpandsHookVariables(conn));
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS) void copyWaitsForAnotherProcessToReleaseTheJar() throws Exception {
+        Path from = Files.write(temp.resolve("new.jar"), new byte[]{2}), to = Files.write(temp.resolve("old.jar"), new byte[]{1});
+        java.io.RandomAccessFile lock = new java.io.RandomAccessFile(to.toFile(), "r");
+        Thread release = new Thread(() -> {
+            try { Thread.sleep(700); lock.close(); } catch (Exception ignored) { }
+        });
+        release.start();
+        Main.copyWithRetry(from, to);
+        release.join();
+        assertArrayEquals(new byte[]{2}, Files.readAllBytes(to));
+    }
+
     @Test void malformedJsonIsRejected() {
         for (String value : Arrays.asList("[]", "null", "{", "{\"launcher\":null}", "{\"launcher\":[]}", "{\"launcher\":{},}", "{} junk"))
             assertThrows(RuntimeException.class, () -> InstanceJson.parse(value), value);
@@ -76,6 +108,30 @@ class InstallerIoTest {
         assertEquals(0, result.exitCode, result.output);
         assertTrue(result.output.length() > 60000);
         assertEquals(7, ProcessCapture.run(new String[]{"cmd.exe", "/d", "/c", "echo failure & exit /b 7"}, 30000).exitCode);
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS) void downloaderKeepsTheInstalledJarWhileAFileIsLocked() throws Exception {
+        Path download = temp.resolve("Toolscreen.jar.download");
+        Path installed = temp.resolve("Toolscreen.jar");
+        Files.write(download, "new".getBytes(StandardCharsets.UTF_8));
+        Files.write(installed, "old".getBytes(StandardCharsets.UTF_8));
+        java.io.RandomAccessFile lock = new java.io.RandomAccessFile(download.toFile(), "r");
+        boolean[] keptWhileLocked = new boolean[1];
+        Thread unlock = new Thread(() -> {
+            try {
+                Thread.sleep(600);
+                keptWhileLocked[0] = "old".equals(new String(Files.readAllBytes(installed), StandardCharsets.UTF_8));
+            } catch (Exception ignored) {
+            } finally {
+                try { lock.close(); } catch (java.io.IOException ignored) {}
+            }
+        });
+        unlock.start();
+        ToolscreenInstallerMain.moveIntoPlace(download, installed);
+        unlock.join();
+        assertTrue(keptWhileLocked[0]);
+        assertEquals("new", new String(Files.readAllBytes(installed), StandardCharsets.UTF_8));
+        assertFalse(Files.exists(download));
     }
 
     public static class Sleeper {

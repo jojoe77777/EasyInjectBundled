@@ -13,6 +13,9 @@ import java.io.*;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.regex.Pattern;
@@ -24,9 +27,9 @@ import java.util.regex.Pattern;
  * - Never block game launch unless the user explicitly confirms the update.
  * - No hardcoded repository URLs: all endpoints come from branding.properties.
  * - Windows-friendly replace flow: the running JAR cannot overwrite itself, so we
- *   download into the persistent excluded dlls folder and then spawn a detached
- *   script which replaces the
- *   JAR after this process exits, then spawns the watcher.
+ *   download into the persistent excluded dlls folder, check the file, and then spawn
+ *   a detached script which replaces the JAR after this process exits, then spawns the
+ *   watcher. If the JAR cannot be replaced, the next launch says so.
  */
 public final class Updater {
 
@@ -128,6 +131,13 @@ public final class Updater {
         String remoteVersion = normalizeVersion(latest.tagName);
         String localVersion = normalizeVersion(currentVersion);
         log(logSink, "Current=" + (localVersion.isEmpty() ? currentVersion : localVersion) + ", Latest=" + remoteVersion);
+        File failedMarker = updateFailedMarker(targetJar);
+        boolean lastUpdateFailed = failedMarker.exists();
+        if (lastUpdateFailed) {
+            log(logSink, "The last update could not replace " + targetJar.getAbsolutePath());
+            //noinspection ResultOfMethodCallIgnored
+            failedMarker.delete();
+        }
         if (compareVersions(remoteVersion, localVersion) <= 0) {
             log(logSink, "No update available");
             return false; // up to date
@@ -146,7 +156,8 @@ public final class Updater {
             projectName,
             localVersion.isEmpty() ? currentVersion : localVersion,
             remoteVersion,
-            releasesUrl
+            releasesUrl,
+            lastUpdateFailed
         );
         if (!accepted) {
             log(logSink, "User declined update");
@@ -181,6 +192,8 @@ public final class Updater {
         DownloadResult dl = downloadWithProgressUI(projectName, asset, downloadedJar);
         if (dl == null || !dl.success) {
             log(logSink, "Download failed: " + (dl != null ? dl.message : "Unknown error"));
+            //noinspection ResultOfMethodCallIgnored
+            downloadedJar.delete();
             JOptionPane.showMessageDialog(
                 null,
                 "Update download failed.\n\n" + (dl != null ? dl.message : "Unknown error"),
@@ -194,7 +207,6 @@ public final class Updater {
 
         try {
             scheduleReplaceAndWatcherSpawn(
-                projectName,
                 javaExe,
                 workingDir,
                 downloadedJar,
@@ -206,7 +218,7 @@ public final class Updater {
             log(logSink, "Failed to schedule update install: " + e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : ""));
             JOptionPane.showMessageDialog(
                 null,
-                "Downloaded the update, but failed to schedule installation.\n\n" + e.getMessage(),
+                "The update was downloaded, but it could not be installed.\n\n" + e.getMessage(),
                 projectName + " Updater",
                 JOptionPane.ERROR_MESSAGE
             );
@@ -346,11 +358,13 @@ public final class Updater {
         final String name;
         final String browserDownloadUrl;
         final long size;
+        final String digest;
 
-        Asset(String name, String browserDownloadUrl, long size) {
+        Asset(String name, String browserDownloadUrl, long size, String digest) {
             this.name = name;
             this.browserDownloadUrl = browserDownloadUrl;
             this.size = size;
+            this.digest = digest;
         }
     }
 
@@ -477,7 +491,7 @@ public final class Updater {
         if (name == null || url == null) {
             return null;
         }
-        return new Asset(name, url, size);
+        return new Asset(name, url, size, optString(o, "digest"));
     }
 
     private static String optString(JsonObject obj, String key) {
@@ -584,7 +598,7 @@ public final class Updater {
         }
     }
 
-    private static boolean showUpdateConfirmDialog(String projectName, String localVersion, String remoteVersion, String releasesUrl) {
+    private static boolean showUpdateConfirmDialog(String projectName, String localVersion, String remoteVersion, String releasesUrl, boolean lastUpdateFailed) {
         final String pName = (projectName == null || projectName.trim().isEmpty()) ? "EasyInject" : projectName.trim();
         final String lVer = (localVersion != null) ? localVersion : "";
         final String rVer = (remoteVersion != null) ? remoteVersion : "";
@@ -618,7 +632,8 @@ public final class Updater {
                     root.setOpaque(false);
                     root.setDoubleBuffered(true);
                     root.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
-                    root.setPreferredSize(new Dimension(560, 260));
+                    final Dimension size = new Dimension(560, lastUpdateFailed ? 320 : 260);
+                    root.setPreferredSize(size);
 
                     // Header
                     JPanel header = new JPanel(new BorderLayout(10, 0));
@@ -645,6 +660,15 @@ public final class Updater {
                     line1.setForeground(fg);
                     line1.setAlignmentX(Component.LEFT_ALIGNMENT);
                     body.add(line1);
+
+                    if (lastUpdateFailed) {
+                        JLabel failed = new JLabel("<html><body style='width: 400px; font-family: Segoe UI, sans-serif;'>" +
+                            "<p style='margin:0 0 10px 0; color:#ffa726;'>The last update could not be installed because <b>" +
+                            escapeHtml(pName) + ".jar</b> could not be replaced. Restart your launcher before you update again.</p>" +
+                            "</body></html>");
+                        failed.setAlignmentX(Component.LEFT_ALIGNMENT);
+                        body.add(failed);
+                    }
 
                     JPanel table = new JPanel(new GridBagLayout());
                     table.setOpaque(true);
@@ -739,7 +763,7 @@ public final class Updater {
 
                     dialog.setContentPane(root);
                     dialog.pack();
-                    dialog.setMinimumSize(new Dimension(560, 260));
+                    dialog.setMinimumSize(size);
                     dialog.setLocationRelativeTo(null);
                     dialog.setAlwaysOnTop(true);
                     dialog.setVisible(true);
@@ -783,6 +807,7 @@ public final class Updater {
                             dialog.setStatus(status);
                         }
                     });
+                    DownloadCheck.requireValidJar(outFile, asset.size, asset.digest);
 
                     result[0] = new DownloadResult(true, "OK");
                 } catch (Exception e) {
@@ -841,7 +866,7 @@ public final class Updater {
         void onStatus(String status);
     }
 
-    private static void downloadToFile(String urlStr, File outFile, ProgressCallback cb) throws IOException {
+    static void downloadToFile(String urlStr, File outFile, ProgressCallback cb) throws IOException {
         if (cb != null) {
             cb.onStatus("Connecting...");
         }
@@ -901,6 +926,7 @@ public final class Updater {
                     cb.onProgress(read, total);
                 }
             }
+            DownloadCheck.requireSize(read, total);
         } finally {
             try {
                 in.close();
@@ -931,94 +957,96 @@ public final class Updater {
         return new String(baos.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private static void scheduleReplaceAndWatcherSpawn(
-        String projectName,
+    // Holds the update script's input pipe open until this process exits.
+    private static Process updateScript;
+
+    /**
+     * Copy the new JAR next to the target, then start a script that swaps them once this JVM has exited.
+     * Throws if the target folder cannot be written, so that is known before the launch is stopped.
+     */
+    static Process scheduleReplaceAndWatcherSpawn(
         String javaExe,
         String workingDir,
         File downloadedJar,
         File targetJar
     ) throws IOException {
-        // Create a detached .cmd script so we can overwrite the target after this JVM exits.
-        File scriptDir = downloadedJar.getParentFile();
-        File script = new File(scriptDir, "apply-update-" + System.currentTimeMillis() + ".cmd");
+        Path target = targetJar.toPath().toAbsolutePath();
+        if (Files.isSymbolicLink(target)) {
+            target = target.toRealPath();
+        }
+        if (Files.exists(target) && !Files.isWritable(target)) {
+            throw new IOException(target + " is write-protected.");
+        }
 
         String javaPath = (javaExe == null || javaExe.trim().isEmpty()) ? "javaw.exe" : javaExe.trim();
         String wd = (workingDir == null || workingDir.trim().isEmpty()) ? new File(".").getAbsolutePath() : workingDir.trim();
+        File script = new File(downloadedJar.getAbsoluteFile().getParentFile(), "apply-update-" + System.currentTimeMillis() + ".cmd");
 
-        String scriptText = buildWindowsUpdateScript(projectName, javaPath, wd, downloadedJar, targetJar);
-
-        writeTextFile(script, scriptText);
-
-        // Run detached.
-        ProcessBuilder pb = new ProcessBuilder(
-            "cmd",
-            "/C",
-            "start",
-            "\"\"",
-            "/B",
-            script.getAbsolutePath()
-        );
-        pb.directory(new File(wd));
-        pb.start();
-    }
-
-    private static String buildWindowsUpdateScript(
-        String projectName,
-        String javaExe,
-        String workingDir,
-        File downloadedJar,
-        File targetJar
-    ) {
-        // Retry copy for a bit in case the file is still locked while this process is shutting down.
-        // Then start watcher from the replaced jar.
-        String dl = downloadedJar.getAbsolutePath();
-        String tgt = targetJar.getAbsolutePath();
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("@echo off\r\n");
-        sb.append("setlocal enableextensions enabledelayedexpansion\r\n");
-        sb.append("set \"DL=").append(escapeForCmdSet(dl)).append("\"\r\n");
-        sb.append("set \"TGT=").append(escapeForCmdSet(tgt)).append("\"\r\n");
-        sb.append("set \"JAVA=").append(escapeForCmdSet(javaExe)).append("\"\r\n");
-        sb.append("set \"WD=").append(escapeForCmdSet(workingDir)).append("\"\r\n");
-        sb.append("set \"NAME=").append(escapeForCmdSet(projectName)).append("\"\r\n");
-        sb.append("\r\n");
-        sb.append("set /a tries=0\r\n");
-        sb.append(":retry\r\n");
-        sb.append("set /a tries+=1\r\n");
-        sb.append("copy /Y \"%DL%\" \"%TGT%\" >nul 2>nul\r\n");
-        sb.append("if %errorlevel%==0 goto ok\r\n");
-        sb.append("if %tries% GEQ 30 goto fail\r\n");
-        sb.append("timeout /t 1 /nobreak >nul\r\n");
-        sb.append("goto retry\r\n");
-        sb.append("\r\n");
-        sb.append(":ok\r\n");
-        sb.append("del /f /q \"%DL%\" >nul 2>nul\r\n");
-        sb.append("pushd \"%WD%\"\r\n");
-        sb.append("start \"\" /B \"%JAVA%\" -jar \"%TGT%\" --watcher\r\n");
-        sb.append("popd\r\n");
-        sb.append("goto cleanup\r\n");
-        sb.append("\r\n");
-        sb.append(":fail\r\n");
-        sb.append("REM If we cannot replace, still try to start watcher from current jar.\r\n");
-        sb.append("pushd \"%WD%\"\r\n");
-        sb.append("start \"\" /B \"%JAVA%\" -jar \"%TGT%\" --watcher\r\n");
-        sb.append("popd\r\n");
-        sb.append("\r\n");
-        sb.append(":cleanup\r\n");
-        sb.append("endlocal\r\n");
-        sb.append("del /f /q \"%~f0\" >nul 2>nul\r\n");
-        return sb.toString();
-    }
-
-    private static String escapeForCmdSet(String s) {
-        // For: set "VAR=..."
-        // Only need to escape embedded quotes. Other metacharacters are okay inside quoted value.
-        if (s == null) {
-            return "";
+        Path newJar;
+        try {
+            newJar = Files.createTempFile(target.getParent(), "update-", ".tmp");
+        } catch (IOException e) {
+            throw new IOException("Cannot write to " + target.getParent(), e);
         }
-        return s.replace("\"", "\"\"");
+        try {
+            Files.copy(downloadedJar.toPath(), newJar, StandardCopyOption.REPLACE_EXISTING);
+            writeTextFile(script, UPDATE_SCRIPT);
+
+            // Paths go through the environment: in the script text, cmd would misread %, ! and non-ASCII characters.
+            ProcessBuilder pb = new ProcessBuilder("cmd.exe", "/D", "/V:OFF", "/S", "/C", "\"\"%EASYINJECT_SCRIPT%\"\"");
+            pb.environment().put("EASYINJECT_SCRIPT", script.getPath());
+            pb.environment().put("EASYINJECT_NEW_JAR", newJar.toString());
+            pb.environment().put("EASYINJECT_REPLACE", target.toString());
+            pb.environment().put("EASYINJECT_FAILED", updateFailedMarker(targetJar).getAbsolutePath());
+            pb.environment().put("EASYINJECT_JAR", targetJar.getAbsolutePath());
+            pb.environment().put("EASYINJECT_JAVA", javaPath);
+            pb.directory(new File(wd));
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(new File("NUL"));
+            updateScript = pb.start();
+        } catch (IOException | RuntimeException e) {
+            Files.deleteIfExists(newJar);
+            Files.deleteIfExists(script.toPath());
+            throw e;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        downloadedJar.delete();
+        return updateScript;
     }
+
+    /** The update script creates this file when it could not replace the JAR. */
+    static File updateFailedMarker(File targetJar) {
+        return new File(targetJar.getAbsolutePath() + ".update-failed");
+    }
+
+    // Must stay ASCII. Moving the finished copy over the JAR swaps it in one step, and fails while any JVM has
+    // the JAR open. ping is the delay because timeout refuses to run without a console.
+    // The watcher starts only if one of the first two attempts worked. Later the user may have started the game
+    // again with the old JAR, and a second watcher would inject it twice.
+    private static final String UPDATE_SCRIPT = String.join("\r\n",
+        "@echo off",
+        "setlocal enableextensions disabledelayedexpansion",
+        "rem Input is a pipe from the JVM that wrote this script. This line waits until that JVM has exited.",
+        "set /p EASYINJECT_WAIT=",
+        "set /a tries=0",
+        ":retry",
+        "move /Y \"%EASYINJECT_NEW_JAR%\" \"%EASYINJECT_REPLACE%\" >nul 2>nul",
+        "if not errorlevel 1 goto ok",
+        "set /a tries+=1",
+        "if %tries% GEQ 30 goto fail",
+        "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul 2>nul",
+        "goto retry",
+        ":ok",
+        "del /f /q \"%EASYINJECT_FAILED%\" >nul 2>nul",
+        "if %tries% GEQ 2 goto end",
+        "start \"\" /B \"%EASYINJECT_JAVA%\" -jar \"%EASYINJECT_JAR%\" --watcher",
+        "goto end",
+        ":fail",
+        "del /f /q \"%EASYINJECT_NEW_JAR%\" >nul 2>nul",
+        "echo The update could not replace this JAR.>\"%EASYINJECT_FAILED%\"",
+        ":end",
+        "del /f /q \"%~f0\" >nul 2>nul",
+        "");
 
     private static void writeTextFile(File f, String text) throws IOException {
         OutputStream out = new FileOutputStream(f);
