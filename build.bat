@@ -60,7 +60,7 @@ if exist "custom-dlls\Toolscreen.dll" (
 )
 
 REM Build both installer JAR variants and the existing downloader JAR.
-call mvn clean package -Dbrand.name=%BRAND_NAME% -Dbrand.version=%BRAND_VERSION%
+call mvn clean package "-Dbrand.name=%BRAND_NAME%" "-Dbrand.version=%BRAND_VERSION%"
 
 if %ERRORLEVEL% NEQ 0 goto :build_failed
 

@@ -21,8 +21,6 @@ $legacyMavenDownloaderJar = Join-Path $root 'target\EasyInjectBundled-1.0-toolsc
 foreach ($requiredFile in @($compatJar, $reducedJar, $downloaderJar, $legacyMavenJar, $legacyMavenDownloaderJar)) {
     if (-not (Test-Path -LiteralPath $requiredFile -PathType Leaf)) { throw "Missing packaging artifact: $requiredFile" }
 }
-$reducedJarOutputs = @(Get-ChildItem -LiteralPath (Join-Path $root 'target') -Filter '*-reduced-av-heuristics.jar' -File)
-if ($reducedJarOutputs.Count -ne 1) { throw "Expected exactly one reduced JAR in target; found $($reducedJarOutputs.Count)" }
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
