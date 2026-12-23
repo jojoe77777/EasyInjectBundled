@@ -85,6 +85,7 @@ public class Main {
     private static final String LOGGER_DLL_NAME = "liblogger_" + PAYLOAD_ARCH + ".dll";
     private static final String LOG_FILE = "injector.log";
     private static final int POLL_INTERVAL_MS = 100;
+    private static final int LONG_WAIT_POLL_INTERVAL_MS = 500;
     private static final int TIMEOUT_SECONDS = 120;
     // Prism and MultiMC run the pre-launch command before they download the game's files.
     private static final int LAUNCHER_TIMEOUT_SECONDS = 30 * 60;
@@ -3582,10 +3583,10 @@ public class Main {
             command.add("-jar");
             command.add(jarPath);
             command.add(WATCHER_ARG);
-            ProcessUtils.ProcessIdentity launcher = ProcessUtils.findLauncher();
+            String launcher = findLauncherArgument();
             if (launcher != null) {
                 command.add(LAUNCHER_ARG);
-                command.add(launcher.toString());
+                command.add(launcher);
             }
 
             ProcessBuilder pb = new ProcessBuilder(command);
@@ -3772,9 +3773,28 @@ public class Main {
     }
 
     private static boolean isStandardOutputPipe() {
-        WindowsNative.Kernel32Ex kernel32 = WindowsNative.Kernel32Ex.INSTANCE;
-        WinNT.HANDLE handle = kernel32.GetStdHandle(WindowsNative.STD_OUTPUT_HANDLE);
-        return handle != null && kernel32.GetFileType(handle) == WindowsNative.FILE_TYPE_PIPE;
+        try {
+            WindowsNative.Kernel32Ex kernel32 = WindowsNative.Kernel32Ex.INSTANCE;
+            WinNT.HANDLE handle = kernel32.GetStdHandle(WindowsNative.STD_OUTPUT_HANDLE);
+            return handle != null && kernel32.GetFileType(handle) == WindowsNative.FILE_TYPE_PIPE;
+        } catch (LinkageError e) {
+            return false; // See findLauncherArgument.
+        }
+    }
+
+    /**
+     * The launcher for the watcher's command line, or null.
+     *
+     * JNA cannot load where antivirus or an app control policy blocks its DLL. The game must still start then,
+     * although without Toolscreen.
+     */
+    static String findLauncherArgument() {
+        try {
+            ProcessUtils.ProcessIdentity launcher = ProcessUtils.findLauncher();
+            return launcher == null ? null : launcher.toString();
+        } catch (LinkageError e) {
+            return null;
+        }
     }
 
     private static Thread relayOutput(InputStream in, java.io.PrintStream out) {
@@ -3812,9 +3832,9 @@ public class Main {
         }
     }
 
-    /** Same form as the native installer. With /S, cmd removes only the outer quotes added here. */
+    /** With /S, cmd removes only the outer quotes added here. AutoRun commands still run: a line can depend on them. */
     static ProcessBuilder prelaunchLineProcess(String line) {
-        return new ProcessBuilder("cmd.exe", "/D", "/S", "/C", "\"" + line + "\"");
+        return new ProcessBuilder("cmd.exe", "/S", "/C", "\"" + line + "\"");
     }
 
     /**
@@ -3994,8 +4014,6 @@ public class Main {
                         continue;
                     }
 
-                    String procCmdLine = ProcessUtils.getProcessCommandLine(proc.processId);
-
                     // Skip PIDs we've already verified don't match
                     if (checkedPids.contains(proc.processId)) {
                         if (logPoll) {
@@ -4003,6 +4021,8 @@ public class Main {
                         }
                         continue;
                     }
+
+                    String procCmdLine = ProcessUtils.getProcessCommandLine(proc.processId);
 
                     // Check working directory for this process
                     String procCwd = ProcessUtils.getProcessWorkingDirectory(proc.processId);
@@ -4082,7 +4102,7 @@ public class Main {
                     return 1;
                 }
 
-                sleep(POLL_INTERVAL_MS);
+                sleep(pollIntervalMs(System.currentTimeMillis() - startTime));
             }
 
             log("[" + PROJECT_NAME + "] Target identified; injecting immediately without waiting for a window.");
@@ -4148,6 +4168,11 @@ public class Main {
         } catch (IOException | RuntimeException e) {
             return normalizePathForCompare(path);
         }
+    }
+
+    // A wait this long is a download or a launch that was cancelled, and another game may be running by now.
+    static int pollIntervalMs(long elapsedMs) {
+        return elapsedMs <= TIMEOUT_SECONDS * 1000L ? POLL_INTERVAL_MS : LONG_WAIT_POLL_INTERVAL_MS;
     }
 
     static boolean shouldKeepWaiting(long elapsedMs, ProcessUtils.ProcessIdentity launcher) {

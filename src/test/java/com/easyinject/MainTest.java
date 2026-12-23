@@ -29,6 +29,10 @@ class MainTest {
     public static class PrelaunchRunner {
         public static void main(String[] args) throws Exception {
             int exit = 0;
+            if (Boolean.getBoolean("test.noJna")) {
+                if (Main.findLauncherArgument() != null) throw new AssertionError("JNA was not blocked");
+                System.out.println("blocked");
+            }
             for (String line : args) exit = Main.runPrelaunchLine(line.replace('\'', '"'), new File("."));
             System.out.println("exit " + exit);
             System.exit(exit);
@@ -101,8 +105,13 @@ class MainTest {
     }
 
     private static Process startRunner(ProcessBuilder.Redirect output, String... lines) throws IOException {
-        ProcessBuilder pb = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java.exe").toString(),
-            "-cp", System.getProperty("java.class.path"), PrelaunchRunner.class.getName());
+        return startRunner(output, new String[0], lines);
+    }
+
+    private static Process startRunner(ProcessBuilder.Redirect output, String[] jvmArguments, String... lines) throws IOException {
+        ProcessBuilder pb = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java.exe").toString());
+        pb.command().addAll(Arrays.asList(jvmArguments));
+        pb.command().addAll(Arrays.asList("-cp", System.getProperty("java.class.path"), PrelaunchRunner.class.getName()));
         pb.command().addAll(Arrays.asList(lines));
         return pb.redirectOutput(output).redirectError(ProcessBuilder.Redirect.INHERIT).start();
     }
@@ -129,6 +138,22 @@ class MainTest {
         File log = temp.resolve("out.txt").toFile();
         assertEquals(0, startRunner(ProcessBuilder.Redirect.to(log), "echo hi").waitFor());
         assertEquals("hi\r\nexit 0", new String(Files.readAllBytes(log.toPath()), StandardCharsets.US_ASCII).trim());
+    }
+
+    /** Antivirus and app control policies can block JNA's DLL. The launcher must not stop the game for that. */
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aBlockedJnaDllDoesNotStopTheLaunch() throws Exception {
+        File log = temp.resolve("out.txt").toFile();
+        String[] blocked = { "-Dtest.noJna=true", "-Djna.nosys=true", "-Djna.tmpdir=" + Files.createFile(temp.resolve("not a folder")) };
+        assertEquals(0, startRunner(ProcessBuilder.Redirect.to(log), blocked, "echo hi").waitFor());
+        assertEquals("blocked\r\nhi\r\nexit 0", new String(Files.readAllBytes(log.toPath()), StandardCharsets.US_ASCII).trim());
+    }
+
+    @Test
+    void aLongWaitChecksLessOften() {
+        assertEquals(100, Main.pollIntervalMs(0));
+        assertEquals(100, Main.pollIntervalMs(120_000));
+        assertEquals(500, Main.pollIntervalMs(120_001));
     }
 
     @Test @EnabledOnOs(OS.WINDOWS)
