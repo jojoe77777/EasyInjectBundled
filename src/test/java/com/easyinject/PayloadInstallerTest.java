@@ -60,6 +60,7 @@ class PayloadInstallerTest {
         Path shared = Files.createDirectories(temp.resolve("dlls" + holdMs));
         java.util.concurrent.atomic.AtomicInteger held = new java.util.concurrent.atomic.AtomicInteger();
         java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.CountDownLatch scanning = new java.util.concurrent.CountDownLatch(1);
         Thread scanner = new Thread(() -> {
             Map<Path, java.io.FileInputStream> open = new java.util.HashMap<Path, java.io.FileInputStream>();
             Map<Path, Long> closeAt = new java.util.HashMap<Path, Long>();
@@ -77,13 +78,20 @@ class PayloadInstallerTest {
                 for (Path path : new java.util.ArrayList<Path>(open.keySet())) {
                     if (System.currentTimeMillis() >= closeAt.get(path)) close(open.remove(path));
                 }
+                scanning.countDown();
             }
             for (java.io.FileInputStream in : open.values()) close(in);
         });
         scanner.start();
         try {
+            scanning.await();
             Map<String, byte[]> files = payload(new byte[8 << 20]);
             PayloadInstaller.Result result = PayloadInstaller.install(shared, files);
+            // On a busy PC the files can be in place before the scanner thread gets to run.
+            for (int i = 0; i < 20 && held.get() == 0; i++) {
+                for (Path path : result.installed) Files.delete(path);
+                result = PayloadInstaller.install(shared, files);
+            }
             assertInstalled(result, result.directory, files);
             assertTrue(held.get() > 0);
             return result.directory;
@@ -110,5 +118,29 @@ class PayloadInstallerTest {
         } finally {
             library.dispose();
         }
+    }
+
+    @Test
+    void filesReplacedDuringTheWaitAndMissingDllsAreNoticed() throws Exception {
+        java.util.Map<String, byte[]> files = new java.util.LinkedHashMap<String, byte[]>();
+        files.put("liblogger_x64.dll", new byte[] {1});
+        files.put("layer.json", new byte[] {2});
+        PayloadInstaller.Result result = PayloadInstaller.install(temp.resolve("dlls"), files);
+        assertTrue(result.isUnchanged());
+        result.expected.addAll(files.keySet());
+        assertEquals(java.util.Collections.emptyList(), result.missingDlls());
+        result.expected.add("Toolscreen.dll");
+        assertEquals(java.util.Collections.singletonList("Toolscreen.dll"), result.missingDlls());
+        assertEquals(1, result.dlls().size());
+
+        Path logger = result.dlls().get(0);
+        java.nio.file.attribute.FileTime time = Files.getLastModifiedTime(logger);
+        Files.write(logger, new byte[] {3});
+        Files.setLastModifiedTime(logger, java.nio.file.attribute.FileTime.fromMillis(time.toMillis() + 1000));
+        assertFalse(result.isUnchanged());
+        assertTrue(PayloadInstaller.install(temp.resolve("dlls"), files).isUnchanged());
+        assertArrayEquals(new byte[] {1}, Files.readAllBytes(logger));
+        Files.delete(logger);
+        assertFalse(result.isUnchanged());
     }
 }

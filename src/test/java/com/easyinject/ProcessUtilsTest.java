@@ -4,12 +4,18 @@ import com.easyinject.ProcessUtils.ProcessEntry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.IntPredicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -19,12 +25,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProcessUtilsTest {
     private static final int GAME = 2348;
 
-    private static List<Integer> leaves(Map<Integer, Long> times, ProcessEntry... processes) {
+    /** The Java processes that are not skipped because of a JVM that they started. */
+    private static List<Integer> leaves(Map<Integer, Long> times, IntPredicate mayBeGame, ProcessEntry... processes) {
         List<Integer> ids = new ArrayList<Integer>();
-        for (ProcessUtils.ProcessInfo process : ProcessUtils.findJavaLeafProcesses(Arrays.asList(processes), times::get)) {
-            ids.add(process.processId);
+        for (ProcessEntry process : processes) {
+            if (ProcessUtils.isJavaExecutable(process.exeName)
+                && ProcessUtils.findJvmChild(Arrays.asList(processes), process.processId, times::get, mayBeGame) == null) {
+                ids.add(process.processId);
+            }
         }
         return ids;
+    }
+
+    private static List<Integer> leaves(Map<Integer, Long> times, ProcessEntry... processes) {
+        return leaves(times, processId -> true, processes);
     }
 
     @Test
@@ -50,6 +64,45 @@ class ProcessUtilsTest {
         assertEquals(Arrays.asList(9000), leaves(times, shim, jvm, console));
         times.remove(GAME);
         assertEquals(Arrays.asList(9000), leaves(times, shim, jvm, console));
+    }
+
+    @Test
+    void aGameWithAHelperProcessIsStillTheGame() {
+        Map<Integer, Long> times = new HashMap<Integer, Long>();
+        times.put(GAME, 1000L);
+        times.put(9000, 1001L);
+        times.put(9004, 1001L);
+        ProcessEntry game = new ProcessEntry(GAME, 1, "javaw.exe");
+        ProcessEntry javaTool = new ProcessEntry(9000, GAME, "java.exe");
+        ProcessEntry tool = new ProcessEntry(9004, GAME, "crashhandler.exe");
+        assertEquals(Arrays.asList(GAME, 9000), leaves(times, processId -> processId != 9000, game, javaTool, tool));
+        assertEquals(Arrays.asList(GAME), leaves(times, game, tool));
+    }
+
+    /** Oracle's helper can run the JVM itself, so its folder name must not keep the game waiting for ever. */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void aJavaHelperIsAwaitedForThreeSecondsAtMost(@TempDir Path temp) throws Exception {
+        for (String folder : new String[] {"javapath", "java8path"}) {
+            Path exe = Files.createDirectory(temp.resolve(folder)).resolve("java.exe");
+            Files.copy(Paths.get(System.getenv("SystemRoot"), "System32", "ping.exe"), exe);
+            Process helper = new ProcessBuilder(exe.toString(), "-n", "30", "127.0.0.1").start();
+            try {
+                int id = 0;
+                for (ProcessEntry process : ProcessUtils.snapshotProcesses()) {
+                    if (process.exeName.equals("java.exe")
+                        && exe.toString().equalsIgnoreCase(ProcessUtils.getProcessExecutablePath(process.processId))) id = process.processId;
+                }
+                assertTrue(ProcessUtils.isPendingJavaShim(id), folder);
+                Thread.sleep(3100);
+                assertFalse(ProcessUtils.isPendingJavaShim(id), folder);
+            } finally {
+                helper.destroyForcibly().waitFor();
+            }
+        }
+        int self = ProcessUtils.getCurrentProcessId();
+        assertTrue(ProcessUtils.hasModule(self, "jvm.dll"));
+        assertFalse(ProcessUtils.hasModule(self, "vm.dll"));
     }
 
     private static String launcherOf(int processId, Map<Integer, Long> times, ProcessEntry... processes) {
@@ -94,14 +147,53 @@ class ProcessUtilsTest {
     @Test
     @EnabledOnOs(OS.WINDOWS)
     void aNewLaunchEndsTheWaitOfAnEarlierWatcher() {
-        String instance = "test-" + System.nanoTime();
-        WatcherTurn first = WatcherTurn.take(instance, 1);
-        WatcherTurn otherInstance = WatcherTurn.take(instance + "-other", 2);
+        String name = "test-" + System.nanoTime();
+        String instance = "Test|" + name;
+        File folder = new File("C:\\" + name);
+        WatcherTurn first = WatcherTurn.take(instance, folder, 1);
+        WatcherTurn otherInstance = WatcherTurn.take(instance + "-other", new File("C:\\" + name + "-other"), 2);
         assertFalse(first.isOver());
-        WatcherTurn second = WatcherTurn.take(instance, 3);
+        WatcherTurn second = WatcherTurn.take(instance, folder, 3);
         assertTrue(first.isOver());
         assertFalse(second.isOver());
         assertFalse(otherInstance.isOver());
+
+        // An older JAR shares only the first name, and the EXE only the second.
+        WatcherTurn.take(instance, null, 4);
+        assertTrue(second.isOver());
+        WatcherTurn third = WatcherTurn.take(instance, folder, 5);
+        assertFalse(third.isOver());
+        WatcherTurn.take("Other product|" + name, folder, 6);
+        assertFalse(third.isOver());
+        WatcherTurn.take(instance + "-exe", folder, 7);
+        assertTrue(third.isOver());
+    }
+
+    /** Whether the path of the JAR has links resolved depends on the Java version. */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void watchersInAJunctionAndInTheRealFolderShareOneName(@TempDir File temp) throws Exception {
+        File real = new File(temp, "real"), link = new File(temp, "link");
+        assertTrue(real.mkdir());
+        assertEquals(0, ProcessCapture.run(new String[] {"cmd.exe", "/c", "mklink", "/J", link.getPath(), real.getPath()}, 10000).exitCode);
+        try {
+            WatcherTurn first = WatcherTurn.take("Test|a-" + System.nanoTime(), link, 1);
+            assertFalse(first.isOver());
+            WatcherTurn.take("Test|b-" + System.nanoTime(), real.toPath().toRealPath().toFile(), 2);
+            assertTrue(first.isOver());
+        } finally {
+            assertTrue(link.delete());
+        }
+    }
+
+    /** The EXE's test has the same value. */
+    @Test
+    void theJarAndTheExeShareOneNamePerInstance() {
+        String name = "Local\\EasyInjectWatcher2-148fc3cce76b3278";
+        assertEquals(name, WatcherTurn.sharedName("Toolscreen", "C:\\Games\\Prism\\instances\\Test"));
+        assertEquals(name, WatcherTurn.sharedName("Toolscreen", "c:/games/PRISM/instances/test/"));
+        assertFalse(name.equals(WatcherTurn.sharedName("Toolscreen", "C:\\Games\\Prism\\instances\\Test2")));
+        assertFalse(WatcherTurn.sharedName("Toolscreen", "C:\\\u00c4").equals(WatcherTurn.sharedName("Toolscreen", "C:\\\u00e4")));
     }
 
     @Test

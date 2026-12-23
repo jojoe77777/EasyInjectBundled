@@ -12,6 +12,7 @@ import com.sun.jna.ptr.IntByReference;
 import java.io.File;
 import java.util.*;
 import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,14 +69,6 @@ public class ProcessUtils {
         }
     }
 
-    private static boolean isIgnorableJavaChildProcess(String exeName) {
-        if (exeName == null) {
-            return false;
-        }
-
-        return exeName.equalsIgnoreCase("conhost.exe");
-    }
-
     /**
      * Process info container.
      */
@@ -102,7 +95,8 @@ public class ProcessUtils {
     /**
      * Classify a Java process by its loaded executable path. Oracle's
      * javapath launcher, for example, is also named javaw.exe but lives
-     * outside a Java home and spawns the actual JVM as its child.
+     * outside a Java home and spawns the actual JVM as its child. Since Java
+     * 8u421 its folder is named java8path.
      */
     public static JavaExecutableKind classifyJavaExecutable(int processId) {
         String executablePath = getProcessExecutablePath(processId);
@@ -122,11 +116,72 @@ public class ProcessUtils {
         }
 
         String normalized = executablePath.replace('/', '\\').toLowerCase(Locale.ROOT);
-        if (normalized.contains("\\javapath\\") ||
-            normalized.contains("\\javapath_target_")) {
+        if (normalized.contains("\\javapath\\") || normalized.contains("\\java8path\\") ||
+            normalized.contains("\\javapath_target_") || normalized.contains("\\java8path_target_")) {
             return JavaExecutableKind.WRAPPER;
         }
         return JavaExecutableKind.UNKNOWN;
+    }
+
+    /**
+     * Whether a launcher shim may still start the JVM as its child. Some run the JVM in their own process
+     * instead, so do not wait for a child once jvm.dll is loaded or the shim is 3 seconds old.
+     */
+    static boolean isPendingJavaShim(int processId) {
+        if (classifyJavaExecutable(processId) != JavaExecutableKind.WRAPPER) {
+            return false;
+        }
+        Long created = getProcessCreationTime(processId);
+        return created != null && ageMs(created) < 3000 && !hasModule(processId, "jvm.dll");
+    }
+
+    /** Milliseconds since a FILETIME. */
+    static long ageMs(long fileTime) {
+        return System.currentTimeMillis() - (fileTime / 10_000 - 11_644_473_600_000L);
+    }
+
+    static boolean hasModule(int processId, String fileName) {
+        HANDLE hProcess = kernel32Ex.OpenProcess(
+            WindowsNative.PROCESS_QUERY_INFORMATION | WindowsNative.PROCESS_VM_READ, false, processId);
+        if (hProcess == null) {
+            return false;
+        }
+        try {
+            return hasModule(hProcess, fileName);
+        } finally {
+            kernel32Ex.CloseHandle(hProcess);
+        }
+    }
+
+    static boolean hasModule(HANDLE hProcess, String fileName) {
+        com.sun.jna.Memory modules = new com.sun.jna.Memory(2048L * Native.POINTER_SIZE);
+        IntByReference needed = new IntByReference();
+        if (!kernel32Ex.K32EnumProcessModules(hProcess, modules, (int) modules.size(), needed)) {
+            return false; // Also when the process has only just been created.
+        }
+        String suffix = "\\" + fileName.toLowerCase(Locale.ROOT);
+        char[] path = new char[32768];
+        for (long offset = 0; offset < Math.min(needed.getValue(), modules.size()); offset += Native.POINTER_SIZE) {
+            int length = kernel32Ex.K32GetModuleFileNameExW(hProcess, modules.getPointer(offset), path, path.length);
+            if (new String(path, 0, length).toLowerCase(Locale.ROOT).endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** False when it cannot be read. */
+    static boolean is32BitProcess(int processId) {
+        HANDLE hProcess = kernel32Ex.OpenProcess(WindowsNative.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (hProcess == null) {
+            return false;
+        }
+        try {
+            IntByReference wow64 = new IntByReference();
+            return kernel32.IsWow64Process(hProcess, wow64) && wow64.getValue() != 0;
+        } finally {
+            kernel32Ex.CloseHandle(hProcess);
+        }
     }
 
     /**
@@ -173,7 +228,7 @@ public class ProcessUtils {
         }
     }
 
-    private static List<ProcessEntry> snapshotProcesses() {
+    static List<ProcessEntry> snapshotProcesses() {
         List<ProcessEntry> processes = new ArrayList<ProcessEntry>();
         HANDLE snapshot = kernel32Ex.CreateToolhelp32Snapshot(WindowsNative.TH32CS_SNAPPROCESS, 0);
         if (snapshot == null || snapshot.equals(INVALID_HANDLE_VALUE)) {
@@ -265,7 +320,8 @@ public class ProcessUtils {
         try {
             return findLauncher(snapshotProcesses(), getCurrentProcessId(), ProcessUtils::getProcessCreationTime,
                 process -> process.exeName.equalsIgnoreCase("cmd.exe") || (isJavaExecutable(process.exeName)
-                    && classifyJavaExecutable(process.processId) == JavaExecutableKind.WRAPPER));
+                    && classifyJavaExecutable(process.processId) == JavaExecutableKind.WRAPPER
+                    && !hasModule(process.processId, "jvm.dll")));
         } catch (LinkageError | RuntimeException e) {
             return null; // The watcher then uses its shorter limit.
         }
@@ -313,51 +369,48 @@ public class ProcessUtils {
         return isChildOf(childId, parentId, ProcessUtils::getProcessCreationTime);
     }
 
-    private static boolean isJavaExecutable(String exeName) {
+    static boolean isJavaExecutable(String exeName) {
         return exeName != null && (exeName.equalsIgnoreCase("java.exe") || exeName.equalsIgnoreCase("javaw.exe"));
     }
 
     /**
-     * We intentionally ignore conhost.exe children
-     * because java.exe often owns one of those even when it is the actual Minecraft JVM.
-     */
-    private static boolean hasChild(List<ProcessEntry> processes, int parentId, IntFunction<Long> creationTime) {
-        for (ProcessEntry process : processes) {
-            if (process.parentProcessId == parentId && !isIgnorableJavaChildProcess(process.exeName)
-                && isChildOf(process.processId, parentId, creationTime)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static List<ProcessInfo> findJavaLeafProcesses(List<ProcessEntry> processes, IntFunction<Long> creationTime) {
-        List<ProcessInfo> leaf = new ArrayList<ProcessInfo>();
-        for (ProcessEntry process : processes) {
-            if (isJavaExecutable(process.exeName) && !hasChild(processes, process.processId, creationTime)) {
-                leaf.add(new ProcessInfo(process.processId, process.exeName));
-            }
-        }
-        return leaf;
-    }
-
-    /**
-     * Find Java processes (java.exe/javaw.exe) that do NOT have child processes, from a single process snapshot.
-     */
-    public static List<ProcessInfo> findJavaLeafProcesses() {
-        return findJavaLeafProcesses(snapshotProcesses(), ProcessUtils::getProcessCreationTime);
-    }
-
-    /**
-     * Check whether a specific PID currently exists as a Java process and has no children.
+     * The JVM that a Java process started to do its work, or null if the process is the JVM itself.
      *
-     * This uses a fresh Toolhelp snapshot, so it reflects current process state and can be
-     * used to revalidate a previously-selected target PID.
+     * A launcher shim gives its JVM the same arguments, so mayBeGame is true for that child. The game can have
+     * other children: conhost.exe, or a tool started by a mod.
      */
-    public static boolean isJavaLeafProcess(int processId) {
-        for (ProcessInfo process : findJavaLeafProcesses()) {
+    static ProcessEntry findJvmChild(List<ProcessEntry> processes, int parentId, IntFunction<Long> creationTime,
+                                     IntPredicate mayBeGame) {
+        for (ProcessEntry process : processes) {
+            if (process.parentProcessId == parentId && isJavaExecutable(process.exeName)
+                && isChildOf(process.processId, parentId, creationTime) && mayBeGame.test(process.processId)) {
+                return process;
+            }
+        }
+        return null;
+    }
+
+    static ProcessEntry findJvmChild(List<ProcessEntry> processes, int parentId) {
+        return findJvmChild(processes, parentId, ProcessUtils::getProcessCreationTime, processId -> {
+            String commandLine = getProcessCommandLine(processId);
+            if (commandLine.isEmpty() || !Main.isLikelyMinecraftCommandLine(commandLine)) {
+                return commandLine.isEmpty();
+            }
+            // A crash helper can be given the game's class name too, but it has a main class of its own.
+            String main = GameFinder.mainClass(commandLine);
+            return main == null || Main.isMinecraftMainClass(main.toLowerCase(Locale.ROOT))
+                || main.equals(GameFinder.mainClass(getProcessCommandLine(parentId)));
+        });
+    }
+
+    /**
+     * Whether a process still runs and has not started a JVM of its own, from a fresh process snapshot.
+     */
+    static boolean isStillTheJvm(int processId) {
+        List<ProcessEntry> processes = snapshotProcesses();
+        for (ProcessEntry process : processes) {
             if (process.processId == processId) {
-                return true;
+                return isJavaExecutable(process.exeName) && findJvmChild(processes, processId) == null;
             }
         }
         return false;

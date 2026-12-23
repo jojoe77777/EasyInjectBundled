@@ -75,6 +75,9 @@ public class WindowsNative {
 
         HANDLE GetStdHandle(int nStdHandle);
         int GetFileType(HANDLE hFile);
+
+        boolean K32EnumProcessModules(HANDLE hProcess, Pointer lphModule, int cb, IntByReference lpcbNeeded);
+        int K32GetModuleFileNameExW(HANDLE hProcess, Pointer hModule, char[] lpFilename, int nSize);
         
         HMODULE GetModuleHandleW(String lpModuleName);
         // Note: GetProcAddress needs ANSI encoding - use Kernel32Ascii interface

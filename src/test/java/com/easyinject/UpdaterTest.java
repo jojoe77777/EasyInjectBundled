@@ -139,6 +139,46 @@ class UpdaterTest {
         }
     }
 
+    /** The game waits for the check, and each byte of a slow answer restarts the read timeout. */
+    @Test
+    void aServerThatAnswersVerySlowlyDoesNotHoldUpTheLaunch() throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread serve = new Thread(() -> {
+                try (Socket socket = server.accept()) {
+                    for (byte b : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII)) {
+                        socket.getOutputStream().write(b);
+                        Thread.sleep(100);
+                    }
+                } catch (IOException | InterruptedException ignored) {
+                }
+            });
+            serve.setDaemon(true);
+            serve.start();
+            String url = "http://" + server.getInetAddress().getHostAddress() + ":" + server.getLocalPort() + "/latest";
+            long start = System.nanoTime();
+            assertThrows(IOException.class, () -> Updater.fetchLatestRelease(url, 1000));
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 2500);
+        }
+        // Other errors are still reported at once.
+        assertThrows(java.net.ConnectException.class, () -> Updater.fetchLatestRelease("http://127.0.0.1:1/", 5000));
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void theUpdatedWatcherStartsInAFolderOutsideTheCodePage() throws Exception {
+        Path folder = Files.createDirectory(temp.resolve("1.16.1 \u2605"));
+        instance = Files.createDirectory(folder.resolve(".minecraft"));
+        target = Files.write(folder.resolve("Toolscreen.jar"), "old".getBytes(StandardCharsets.UTF_8));
+        byte[] expected = Files.readAllBytes(download);
+        Process script = schedule();
+        script.getOutputStream().close();
+        assertTrue(script.waitFor(20, TimeUnit.SECONDS));
+        assertArrayEquals(expected, Files.readAllBytes(target));
+        Path started = instance.resolve("started.txt");
+        for (int i = 0; i < 200 && !(Files.exists(started) && Files.size(started) > 0); i++) Thread.sleep(50);
+        assertEquals("--watcher", new String(Files.readAllBytes(started), StandardCharsets.UTF_8));
+        for (int i = 0; i < 200 && !folder.toFile().renameTo(temp.resolve("done").toFile()); i++) Thread.sleep(50);
+    }
+
     @Test
     void onlyACompleteMatchingJarIsAccepted() throws Exception {
         long size = Files.size(download);

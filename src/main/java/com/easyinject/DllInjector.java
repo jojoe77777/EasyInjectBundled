@@ -2,13 +2,18 @@ package com.easyinject;
 
 import com.sun.jna.Memory;
 import com.sun.jna.Pointer;
+import com.sun.jna.platform.win32.Kernel32;
+import com.sun.jna.platform.win32.WinBase;
 import com.sun.jna.platform.win32.WinDef.*;
+import com.sun.jna.platform.win32.WinNT;
 import com.sun.jna.platform.win32.WinNT.*;
 import com.sun.jna.platform.win32.BaseTSD.SIZE_T;
 import com.sun.jna.ptr.IntByReference;
 
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.function.Consumer;
 
 /**
  * DLL injection implementation using CreateRemoteThread + LoadLibraryW.
@@ -16,6 +21,7 @@ import java.nio.file.Path;
 public class DllInjector {
 
     private static final WindowsNative.Kernel32Ex kernel32 = WindowsNative.Kernel32Ex.INSTANCE;
+    private static final int ERROR_SHARING_VIOLATION = 32;
 
     /**
      * Result of injection attempt with error details.
@@ -24,6 +30,10 @@ public class DllInjector {
         public final boolean success;
         public final String error;
         public final int errorCode;
+        /** The game has ended, so there is nothing left to inject. */
+        boolean gameExited;
+        /** The load has ended without loading the DLL and the game still runs, so a second attempt is safe. */
+        boolean canRetry;
         
         public InjectionResult(boolean success, String error, int errorCode) {
             this.success = success;
@@ -44,13 +54,16 @@ public class DllInjector {
      * Inject a DLL into the target process and return detailed result.
      */
     public static InjectionResult injectDllWithResult(int processId, Path dllPath) {
+        return injectDllWithResult(processId, dllPath, 3000, message -> { });
+    }
+
+    static InjectionResult injectDllWithResult(int processId, Path dllPath, int waitMs, Consumer<String> log) {
         String dllPathStr = dllPath.toAbsolutePath().toString();
         
         // Check if DLL file exists
         if (!dllPath.toFile().exists()) {
             return InjectionResult.failure("DLL file does not exist: " + dllPathStr, 0);
         }
-        long dllSize = dllPath.toFile().length();
 
         // Open the target process with the access policy compiled for this artifact.
         HANDLE hProcess = kernel32.OpenProcess(
@@ -61,11 +74,23 @@ public class DllInjector {
 
         if (hProcess == null) {
             int error = kernel32.GetLastError();
-            return InjectionResult.failure("OpenProcess failed: " + getErrorMessage(error), error);
+            InjectionResult result = InjectionResult.failure("OpenProcess failed: " + getErrorMessage(error), error);
+            result.gameExited = error == 87; // There is no process with this ID.
+            return result;
         }
 
         try {
-            return injectDllToProcessWithResult(hProcess, dllPathStr);
+            waitUntilReadable(dllPathStr, waitMs);
+            InjectionResult result = injectDllToProcessWithResult(hProcess, dllPathStr);
+            if (result.canRetry) {
+                log.accept(result.error + "; trying a second time");
+                Thread.sleep(100);
+                result = injectDllToProcessWithResult(hProcess, dllPathStr);
+            }
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return InjectionResult.failure("Interrupted", 0);
         } finally {
             kernel32.CloseHandle(hProcess);
         }
@@ -86,10 +111,45 @@ public class DllInjector {
         return result.success;
     }
     
+    /** Why Windows cannot open the DLL in the way it does to load it, or 0. */
+    static int openError(String dllPath) {
+        HANDLE file = Kernel32.INSTANCE.CreateFile(dllPath, WinNT.FILE_READ_DATA | WinNT.FILE_EXECUTE,
+            WinNT.FILE_SHARE_READ | WinNT.FILE_SHARE_DELETE, null, WinNT.OPEN_EXISTING, 0, null);
+        if (file == null || WinBase.INVALID_HANDLE_VALUE.equals(file)) {
+            return Kernel32.INSTANCE.GetLastError();
+        }
+        kernel32.CloseHandle(file);
+        return 0;
+    }
+
+    /** A virus scanner can have a new file open for a moment, and then Windows does not load it. */
+    private static void waitUntilReadable(String dllPath, int waitMs) throws InterruptedException {
+        long end = System.nanoTime() + waitMs * 1_000_000L;
+        while (openError(dllPath) == ERROR_SHARING_VIOLATION && System.nanoTime() < end) {
+            Thread.sleep(50);
+        }
+    }
+
+    /**
+     * The failure to report if the game has ended, or null. Its threads then end too, with the exit code of the
+     * process, which looks like the address of a loaded DLL.
+     */
+    static InjectionResult gameExitedResult(HANDLE hProcess) {
+        IntByReference exitCode = new IntByReference();
+        if (!Kernel32.INSTANCE.GetExitCodeProcess(hProcess, exitCode) || exitCode.getValue() == WinBase.STILL_ACTIVE) {
+            return null;
+        }
+        InjectionResult result = InjectionResult.failure(
+            String.format("the game exited while loading this DLL (exit code 0x%08X)", exitCode.getValue()), 0);
+        result.gameExited = true;
+        return result;
+    }
+
     private static String getErrorMessage(int error) {
         switch (error) {
             case 5: return "ERROR_ACCESS_DENIED - Need admin rights or process protection";
             case 6: return "ERROR_INVALID_HANDLE";
+            case ERROR_SHARING_VIOLATION: return "ERROR_SHARING_VIOLATION - another program has the file open";
             case 87: return "ERROR_INVALID_PARAMETER";
             case 299: return "ERROR_PARTIAL_COPY - 32/64-bit mismatch?";
             default: return "Error code " + error;
@@ -183,11 +243,21 @@ public class DllInjector {
                         : "WaitForSingleObject failed: " + getErrorMessage(error), error);
                 }
 
-                // The exit code is the low half of the module handle, or 0 if the DLL was not loaded.
+                InjectionResult exited = gameExitedResult(hProcess);
+                if (exited != null) {
+                    return exited;
+                }
+
+                // The exit code is the low half of the module handle, so a loaded DLL can also give 0.
                 IntByReference exitCode = new IntByReference();
-                if (kernel32.GetExitCodeThread(hThread, exitCode) && exitCode.getValue() == 0) {
-                    return InjectionResult.failure(
-                        "LoadLibraryW failed in the target (DLL blocked, missing dependency or wrong architecture)", 0);
+                if (kernel32.GetExitCodeThread(hThread, exitCode) && exitCode.getValue() == 0
+                    && !ProcessUtils.hasModule(hProcess, new File(dllPath).getName())) {
+                    int error = openError(dllPath);
+                    InjectionResult result = InjectionResult.failure("LoadLibraryW failed in the target (" + (error != 0
+                        ? "the file cannot be opened: " + getErrorMessage(error)
+                        : "DLL blocked, missing dependency or wrong architecture") + ")", error);
+                    result.canRetry = true;
+                    return result;
                 }
                 return InjectionResult.success();
             } finally {

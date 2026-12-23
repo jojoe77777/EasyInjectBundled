@@ -196,7 +196,10 @@ class MainTest {
         for (String command : new String[] {
                 "java net.minecraft.client.main.Main", "java net.fabricmc.loader.impl.launch.knot.KnotClient",
                 "java -cp a.jar net.minecraftforge.bootstrap.ForgeBootstrap" + client,
-                "java -cp a.jar net.neoforged.some.new.EntryPoint" + client}) {
+                "java -cp a.jar net.neoforged.some.new.EntryPoint" + client,
+                "java -cp a.jar com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread" + client,
+                "java -cp a.jar com.cleanroommc.relauncher.wrapper.RelaunchMainWrapper" + client,
+                "java -cp a.jar top.outlands.foundation.boot.Foundation" + client}) {
             assertTrue(Main.isLikelyMinecraftCommandLine(command), command);
         }
         for (String command : new String[] {null, "", " ", "java -jar ATLauncher.jar",
@@ -204,6 +207,7 @@ class MainTest {
                 "java -cp a.jar net.minecraftforge.installer.SimpleInstaller --installServer",
                 "java -cp a.jar net.neoforged.some.new.Server --gameDir .", "java -jar neoforge-installer.jar",
                 "java @libraries/net/neoforged/neoforge/win_args.txt nogui",
+                "java -cp a.jar com.gtnewhorizons.retrofuturabootstrap.Main nogui",
                 "java -Ddescription=net.neoforged.some.new.EntryPoint OtherApp --accessToken c",
                 "java -cp libraries/net/neoforged/a.jar OtherApp --accessToken c"}) {
             assertFalse(Main.isLikelyMinecraftCommandLine(command), command);
@@ -284,6 +288,157 @@ class MainTest {
             assertTrue(refused.error.contains("LoadLibraryW failed"), refused.error);
         } finally {
             Kernel32.INSTANCE.SetErrorMode(errorMode);
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aGameThatEndsDuringTheLoadIsNotReportedAsInjected() throws Exception {
+        assertNull(DllInjector.gameExitedResult(Kernel32.INSTANCE.GetCurrentProcess()));
+        Process game = new ProcessBuilder("cmd.exe", "/D", "/C", "set /p x= & exit 5").start();
+        int id = childOfThisTest("cmd.exe");
+        com.sun.jna.platform.win32.WinNT.HANDLE handle = Kernel32.INSTANCE.OpenProcess(WindowsNative.PROCESS_QUERY_INFORMATION, false, id);
+        try {
+            assertNull(DllInjector.gameExitedResult(handle));
+            game.getOutputStream().close();
+            game.waitFor();
+            DllInjector.InjectionResult exited = DllInjector.gameExitedResult(handle);
+            assertTrue(exited.gameExited && !exited.success && !exited.canRetry);
+            assertTrue(exited.error.contains("0x00000005"), exited.error);
+        } finally {
+            Kernel32.INSTANCE.CloseHandle(handle);
+        }
+    }
+
+    private static int childOfThisTest(String exeName) {
+        for (ProcessUtils.ProcessEntry process : ProcessUtils.snapshotProcesses()) {
+            if (process.exeName.equalsIgnoreCase(exeName) && process.parentProcessId == ProcessUtils.getCurrentProcessId()) return process.processId;
+        }
+        throw new AssertionError("no child " + exeName);
+    }
+
+    /** Opens a copy of a system DLL without sharing, as a virus scanner may do. */
+    private com.sun.jna.platform.win32.WinNT.HANDLE lock(Path dll) throws IOException {
+        Files.copy(Paths.get(System.getenv("SystemRoot"), "System32", "version.dll"), dll);
+        com.sun.jna.platform.win32.WinNT.HANDLE handle = Kernel32.INSTANCE.CreateFile(dll.toString(),
+            com.sun.jna.platform.win32.WinNT.GENERIC_READ, 0, null, com.sun.jna.platform.win32.WinNT.OPEN_EXISTING, 0, null);
+        assertEquals(32, DllInjector.openError(dll.toString()));
+        return handle;
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aDllThatIsInUseForAMomentIsStillInjected() throws Exception {
+        // The DLL stays loaded until the process ends, so it goes into another one.
+        Process target = new ProcessBuilder(Paths.get(System.getenv("SystemRoot"), "System32", "PING.EXE").toString(), "-n", "60", "127.0.0.1").start();
+        try {
+            int id = childOfThisTest("PING.EXE");
+            Path dll = temp.resolve("held.dll");
+            com.sun.jna.platform.win32.WinNT.HANDLE handle = lock(dll);
+            Thread scanner = new Thread(() -> {
+                try { Thread.sleep(700); } catch (InterruptedException ignored) { }
+                Kernel32.INSTANCE.CloseHandle(handle);
+            });
+            scanner.start();
+            DllInjector.InjectionResult result = DllInjector.injectDllWithResult(id, dll);
+            assertTrue(result.success, result.error);
+            assertTrue(ProcessUtils.hasModule(id, "held.dll"));
+            scanner.join();
+        } finally {
+            target.destroyForcibly().waitFor();
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aSecondAttemptIsMadeOnceAndTheReasonIsLogged() throws Exception {
+        Path dll = temp.resolve("held.dll");
+        com.sun.jna.platform.win32.WinNT.HANDLE handle = lock(dll);
+        List<String> log = new java.util.ArrayList<String>();
+        try {
+            DllInjector.InjectionResult result = DllInjector.injectDllWithResult(ProcessUtils.getCurrentProcessId(), dll, 100, log::add);
+            assertFalse(result.success);
+            assertEquals(32, result.errorCode);
+            assertTrue(result.error.contains("another program has the file open"), result.error);
+        } finally {
+            Kernel32.INSTANCE.CloseHandle(handle);
+        }
+        assertEquals(1, log.size(), log.toString());
+        assertTrue(log.get(0).endsWith("trying a second time"), log.get(0));
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aLogThatCannotBeOpenedDoesNotStopTheWatcher() throws Exception {
+        for (boolean readOnly : new boolean[] {false, true}) {
+            File log = temp.resolve(readOnly + ".log").toFile();
+            assertTrue(log.createNewFile());
+            if (readOnly) assertTrue(log.setReadOnly());
+            Process process = Main.startWatcher(new ProcessBuilder("cmd.exe", "/D", "/C", "echo hi& exit 6"), log);
+            assertEquals(6, process.waitFor());
+            assertEquals(readOnly ? 0 : 4, log.length());
+            assertTrue(log.setWritable(true));
+        }
+    }
+
+    @Test
+    void thePreviousLogIsKept() throws Exception {
+        File log = temp.resolve("injector.log").toFile();
+        Path old = temp.resolve("injector.log.old");
+        Main.keepOldLog(log);
+        assertFalse(Files.exists(old));
+        for (String text : new String[] {"first", "second", ""}) {
+            Files.write(log.toPath(), text.getBytes(StandardCharsets.US_ASCII));
+            Main.keepOldLog(log);
+            assertEquals(text.isEmpty() ? "second" : text, new String(Files.readAllBytes(old), StandardCharsets.US_ASCII));
+        }
+        Files.write(log.toPath(), "Target command line: java --accessToken x".getBytes(StandardCharsets.US_ASCII));
+        Main.keepOldLog(log);
+        assertEquals("second", new String(Files.readAllBytes(old), StandardCharsets.US_ASCII));
+    }
+
+    @Test
+    void theLaunchTimeArgumentIsOptional() {
+        assertEquals(134000000000000000L, Main.parseLaunchTime("134000000000000000"));
+        for (String text : new String[] {null, "", "x", "-5", "99999999999999999999"}) assertEquals(0, Main.parseLaunchTime(text));
+    }
+
+    @Test
+    void newCommandsWorkFromTheGameFolder() {
+        assertEquals("\\\"$INST_JAVA\\\" -jar \\\"../Toolscreen.jar\\\"", Main.preLaunchCommandCfg("Toolscreen.jar"));
+        assertEquals("\\\"$INST_JAVA\\\" -jar \\\"../.minecraft/Toolscreen.jar\\\"", Main.preLaunchCommandCfg(".minecraft/Toolscreen.jar"));
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void aJarInAFolderOutsideTheCodePageIsGivenAsARelativePath() {
+        String star = "C:\\a\\1.16.1 \u2605";
+        if (Main.isAnsi(star)) return; // Windows is set to use UTF-8.
+        assertEquals("C:\\a\\b\\T.jar", Main.jarArgument("C:\\a\\b\\T.jar", "C:\\a\\b\\.minecraft"));
+        assertEquals("..\\T.jar", Main.jarArgument(star + "\\T.jar", star + "\\.minecraft"));
+        assertEquals("T.jar", Main.jarArgument(star + "\\T.jar", star));
+        assertEquals(star + "\\T.jar", Main.jarArgument(star + "\\T.jar", "D:\\x"));
+        assertEquals(star + "\\T.jar", Main.jarArgument(star + "\\T.jar", "C:\\a"));
+    }
+
+    /** Prints the folder that JNA is told to use, and loads JNA. */
+    public static class JnaRunner {
+        public static void main(String[] args) {
+            Main.chooseJnaFolder();
+            Kernel32.INSTANCE.GetCurrentProcessId();
+            System.out.println(System.getProperty("jna.tmpdir"));
+        }
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void jnaLoadsWithATempFolderOutsideTheCodePage() throws Exception {
+        String home = folder("home").getPath();
+        for (String name : new String[] {"tmp \u2605", "tmp"}) {
+            String tmp = folder(name).getPath();
+            File out = temp.resolve("jna.txt").toFile();
+            ProcessBuilder pb = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java.exe").toString(),
+                "-Duser.home=" + home, "-cp", System.getProperty("java.class.path"), JnaRunner.class.getName());
+            pb.environment().put("TEMP", tmp);
+            pb.environment().put("TMP", tmp);
+            assertEquals(0, pb.redirectError(temp.resolve("jna-err.txt").toFile()).redirectOutput(out).start().waitFor());
+            String chosen = new String(Files.readAllBytes(out.toPath()), StandardCharsets.UTF_8).trim();
+            assertEquals(Main.isAnsi(tmp) ? "null" : new File(Main.getPreferredPersistentDllDir().getParentFile().getPath()
+                .replace(System.getProperty("user.home"), home), "jna").getPath(), chosen);
         }
     }
 

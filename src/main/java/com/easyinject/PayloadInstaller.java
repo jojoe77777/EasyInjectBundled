@@ -9,8 +9,12 @@ import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Installs the bundled DLLs and support files into a directory shared by every
@@ -22,12 +26,59 @@ final class PayloadInstaller {
         Path directory;
         final List<Path> installed = new ArrayList<Path>();
         final List<String> errors = new ArrayList<String>();
+        /** The files that belong to this version, also those that could not be read or written. */
+        final Set<String> expected = new LinkedHashSet<String>();
+        private final Map<Path, String> stamps = new HashMap<Path, String>();
+
+        List<Path> dlls() {
+            List<Path> dlls = new ArrayList<Path>();
+            for (Path path : installed) {
+                if (isDll(path.getFileName().toString())) dlls.add(path);
+            }
+            return dlls;
+        }
+
+        List<String> missingDlls() {
+            List<String> missing = new ArrayList<String>();
+            for (String name : expected) {
+                if (isDll(name)) missing.add(name);
+            }
+            for (Path path : installed) missing.remove(path.getFileName().toString());
+            return missing;
+        }
+
+        private static boolean isDll(String name) {
+            return name.toLowerCase(Locale.ROOT).endsWith(".dll");
+        }
+
+        /** Another instance with a different build can replace the files while the game is awaited. */
+        boolean isUnchanged() {
+            for (Path path : installed) {
+                String stamp = stamp(path);
+                if (stamp == null || !stamp.equals(stamps.get(path))) return false;
+            }
+            return true;
+        }
+
+        private static String stamp(Path path) {
+            try {
+                return Files.size(path) + " " + Files.getLastModifiedTime(path);
+            } catch (IOException e) {
+                return null;
+            }
+        }
     }
 
     private PayloadInstaller() {
     }
 
     static Result install(Path sharedDirectory, Map<String, byte[]> files) {
+        Result result = installFiles(sharedDirectory, files);
+        for (Path path : result.installed) result.stamps.put(path, Result.stamp(path));
+        return result;
+    }
+
+    private static Result installFiles(Path sharedDirectory, Map<String, byte[]> files) {
         Result result = new Result();
         try {
             installAll(sharedDirectory, files);

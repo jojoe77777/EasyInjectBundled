@@ -18,6 +18,10 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
@@ -117,7 +121,7 @@ public final class Updater {
 
         LatestRelease latest;
         try {
-            latest = fetchLatestRelease(apiUrl);
+            latest = fetchLatestRelease(apiUrl, CHECK_LIMIT_MS);
         } catch (Exception e) {
             log(logSink, "Skipped: network/API error while checking latest release: " + e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : ""));
             return false;
@@ -368,13 +372,31 @@ public final class Updater {
         }
     }
 
+    // The game waits for this check. The timeouts of a connection apply to each address and each read, so a slow
+    // network or server could hold it up for much longer than they say.
+    private static final long CHECK_LIMIT_MS = 6000;
+
+    static LatestRelease fetchLatestRelease(String apiUrl, long limitMs) throws Exception {
+        FutureTask<LatestRelease> check = new FutureTask<LatestRelease>(() -> fetchLatestRelease(apiUrl));
+        Thread thread = new Thread(check, "EasyInject-update-check");
+        thread.setDaemon(true);
+        thread.start();
+        try {
+            return check.get(limitMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            throw new IOException("no complete answer within " + limitMs / 1000 + " seconds");
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+        }
+    }
+
     private static LatestRelease fetchLatestRelease(String apiUrl) throws IOException {
         HttpURLConnection conn = openHttp(new URL(apiUrl));
         conn.setRequestMethod("GET");
         conn.setRequestProperty("Accept", "application/vnd.github+json");
         conn.setRequestProperty("User-Agent", "EasyInject-Updater");
-        conn.setConnectTimeout(10_000);
-        conn.setReadTimeout(15_000);
+        conn.setConnectTimeout(4_000);
+        conn.setReadTimeout(5_000);
 
         int code = conn.getResponseCode();
         InputStream in = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
@@ -998,7 +1020,7 @@ public final class Updater {
             pb.environment().put("EASYINJECT_NEW_JAR", newJar.toString());
             pb.environment().put("EASYINJECT_REPLACE", target.toString());
             pb.environment().put("EASYINJECT_FAILED", updateFailedMarker(targetJar).getAbsolutePath());
-            pb.environment().put("EASYINJECT_JAR", targetJar.getAbsolutePath());
+            pb.environment().put("EASYINJECT_JAR", Main.jarArgument(targetJar.getAbsolutePath(), wd));
             pb.environment().put("EASYINJECT_JAVA", javaPath);
             pb.directory(new File(wd));
             pb.redirectErrorStream(true);

@@ -73,6 +73,7 @@ public class Main {
     
     private static final String WATCHER_ARG = "--watcher";
     private static final String LAUNCHER_ARG = "--launcher";
+    private static final String STARTED_ARG = "--started";
     private static final String INFO_ARG = "--info";
     private static final String PRELAUNCH_ARG = "--prelaunch";
     private static final String DEFENDER_ELEVATED_ENSURE_ARG = "--defender-elevated-ensure";
@@ -89,6 +90,9 @@ public class Main {
     private static final int TIMEOUT_SECONDS = 120;
     // Prism and MultiMC run the pre-launch command before they download the game's files.
     private static final int LAUNCHER_TIMEOUT_SECONDS = 30 * 60;
+    // Some mods for old versions restart the game in a newer Java. The new JVM can start after the first has ended.
+    private static final int RESTART_WAIT_SECONDS = 60;
+    private static final int RESTART_WAIT_AFTER_EXIT_SECONDS = 5;
 
     static String payloadArchitectureFor(String architecture) {
         String arch = architecture == null ? "" : architecture.toLowerCase(java.util.Locale.ROOT);
@@ -181,6 +185,7 @@ public class Main {
 
     public static void main(String[] args) {
         OsCheck.requireWindowsOrExit(PROJECT_NAME);
+        chooseJnaFolder();
 
         // Internal elevated helper mode (used to ensure Defender exclusions with a single UAC prompt).
         if (hasArgument(args, DEFENDER_ELEVATED_ENSURE_ARG)) {
@@ -191,7 +196,8 @@ public class Main {
         if (hasArgument(args, INFO_ARG)) {
             System.exit(runInfoMode());
         } else if (hasArgument(args, WATCHER_ARG)) {
-            System.exit(runWatcherMode(ProcessUtils.ProcessIdentity.parse(getArgumentValue(args, LAUNCHER_ARG))));
+            System.exit(runWatcherMode(ProcessUtils.ProcessIdentity.parse(getArgumentValue(args, LAUNCHER_ARG)),
+                parseLaunchTime(getArgumentValue(args, STARTED_ARG))));
         } else {
             // Check if running from pre-launch (has --prelaunch flag or INST_ID env var) or double-clicked
             String instId = System.getenv("INST_ID");
@@ -201,6 +207,69 @@ public class Main {
                 System.exit(showDoubleClickWarning());
             }
         }
+    }
+
+    /** Returns 0 if there is nothing usable. */
+    static long parseLaunchTime(String text) {
+        try {
+            return Math.max(0, Long.parseLong(text));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /** Java passes paths in the ANSI code page to java.exe's command line and to LoadLibrary. */
+    static boolean isAnsi(String path) {
+        try {
+            return Charset.forName(System.getProperty("sun.jnu.encoding")).newEncoder().canEncode(path);
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    /**
+     * JNA loads its DLL from the TEMP folder. If that path is not ANSI, use a folder of our own instead. It must
+     * be one that other users of the PC cannot write to, so not ProgramData.
+     */
+    static void chooseJnaFolder() {
+        if (System.getProperty("jna.tmpdir") != null || isAnsi(System.getProperty("java.io.tmpdir", ""))) {
+            return;
+        }
+        List<File> folders = new ArrayList<File>();
+        folders.add(new File(getPreferredPersistentDllDir().getParentFile(), "jna"));
+        String jarPath = safeGetJarPathOrNull();
+        if (jarPath != null) {
+            folders.add(new File(new File(jarPath).getParentFile(), "jna"));
+        }
+        for (File folder : folders) {
+            if (isAnsi(folder.getAbsolutePath()) && (folder.isDirectory() || folder.mkdirs())) {
+                System.setProperty("jna.tmpdir", folder.getAbsolutePath());
+                return;
+            }
+        }
+    }
+
+    /** The JAR for a java command that runs in workingDir: a relative path if java.exe cannot read the full one. */
+    static String jarArgument(String jarPath, String workingDir) {
+        if (!isAnsi(jarPath)) {
+            try {
+                String relative = new File(workingDir).getAbsoluteFile().toPath().relativize(new File(jarPath).toPath()).toString();
+                if (isAnsi(relative)) {
+                    return relative;
+                }
+            } catch (IllegalArgumentException e) {
+                // They are on different drives.
+            }
+        }
+        return jarPath;
+    }
+
+    /**
+     * Prism and MultiMC run the command in the game folder, which is directly inside the instance folder. A path
+     * from there keeps working when the instance folder gets a name that java.exe cannot read.
+     */
+    static String preLaunchCommandCfg(String jarRelativePath) {
+        return "\\\"$INST_JAVA\\\" -jar \\\"../" + jarRelativePath + "\\\"";
     }
 
     /**
@@ -268,7 +337,7 @@ public class Main {
         }
 
         String jarRelativePath = (instanceDir.equals(jarDir) ? "" : jarDir.getName() + "/") + jarFilename;
-        String prelaunchCommand = "\\\"$INST_JAVA\\\" -jar \\\"$INST_DIR/" + jarRelativePath + "\\\"";
+        String prelaunchCommand = preLaunchCommandCfg(jarRelativePath);
         String prelaunchCommandAtLauncher = "\"$INST_JAVA\" -jar \"$INST_DIR/" + jarRelativePath + "\"";
 
         if (modrinthDetection.error != null) {
@@ -3581,36 +3650,41 @@ public class Main {
             List<String> command = new ArrayList<String>();
             command.add(getCurrentJavaExecutablePath());
             command.add("-jar");
-            command.add(jarPath);
+            command.add(jarArgument(jarPath, workingDir));
             command.add(WATCHER_ARG);
             String launcher = findLauncherArgument();
             if (launcher != null) {
                 command.add(LAUNCHER_ARG);
                 command.add(launcher);
             }
+            Long started = findLaunchTime();
+            if (started != null) {
+                command.add(STARTED_ARG);
+                command.add(started.toString());
+            }
 
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.directory(new File(workingDir));
-            try {
-                File stdioLog = new File(workingDir, "watcher-stdio.log");
-                pb.redirectErrorStream(true);
-                pb.redirectOutput(ProcessBuilder.Redirect.appendTo(stdioLog));
-            } catch (Throwable ignored) {
-                // Best effort: if redirect fails, still avoid inheritIO().
-                // The watcher will log to injector.log via file logging.
-            }
-            
-            pb.start();
-            
-            System.out.println("[" + PROJECT_NAME + "] Watcher process spawned successfully");
-            System.out.println("[" + PROJECT_NAME + "] Launcher exiting - watcher will wait for Java process");
-
+            startWatcher(pb, new File(workingDir, "watcher-stdio.log"));
+            launcherLog("[" + PROJECT_NAME + "] Watcher process started; it waits for the game's Java process");
             return 0;
 
         } catch (Exception e) {
-            System.err.println("[" + PROJECT_NAME + "] ERROR: Failed to spawn watcher process: " + e.getMessage());
-            e.printStackTrace();
-            return 1;
+            // The game must still start, although without the overlay.
+            launcherLog("[" + PROJECT_NAME + "] ERROR: Failed to start the watcher process, so the game starts without "
+                + PROJECT_NAME + ": " + e);
+            return 0;
+        }
+    }
+
+    /** The watcher must not inherit our output: ATLauncher waits until every process has closed it. */
+    static Process startWatcher(ProcessBuilder pb, File stdioLog) throws IOException {
+        pb.redirectErrorStream(true);
+        try {
+            return pb.redirectOutput(ProcessBuilder.Redirect.appendTo(stdioLog)).start();
+        } catch (IOException e) {
+            // The file is write-protected or in use. It only repeats injector.log.
+            return pb.redirectOutput(ProcessBuilder.Redirect.appendTo(new File("NUL"))).start();
         }
     }
 
@@ -3797,6 +3871,15 @@ public class Main {
         }
     }
 
+    /** When this pre-launch command started, or null. The launcher starts the game after it. */
+    static Long findLaunchTime() {
+        try {
+            return ProcessUtils.getProcessCreationTime(ProcessUtils.getCurrentProcessId());
+        } catch (LinkageError e) {
+            return null; // See findLauncherArgument.
+        }
+    }
+
     private static Thread relayOutput(InputStream in, java.io.PrintStream out) {
         Thread thread = new Thread(() -> {
             byte[] buffer = new byte[4096];
@@ -3815,8 +3898,9 @@ public class Main {
     }
 
     private static WatcherTurn takeWatcherTurn() {
+        File instanceRoot = resolveInstanceRootDir();
         return WatcherTurn.take(PROJECT_NAME + "|"
-            + normalizePathForCompare(String.valueOf(resolveInstanceRootDir())).toLowerCase(java.util.Locale.ROOT));
+            + normalizePathForCompare(String.valueOf(instanceRoot)).toLowerCase(java.util.Locale.ROOT), instanceRoot);
     }
 
     /** A watcher that waits for the game has the JAR open, and needs a moment to exit after takeWatcherTurn. */
@@ -3879,7 +3963,7 @@ public class Main {
      * Detects the target Minecraft process by matching working directory
      * to the instance directory where our JAR is located.
      */
-    private static int runWatcherMode(ProcessUtils.ProcessIdentity launcher) {
+    private static int runWatcherMode(ProcessUtils.ProcessIdentity launcher, long launchTime) {
         // Initialize file logging
         initLogging();
 
@@ -3927,35 +4011,17 @@ public class Main {
             // Extract all embedded DLLs to the persistent branded DLL directory
             File dllExtractDir = getEmbeddedDllExtractDir();
             log("[" + PROJECT_NAME + "] Extracting embedded DLLs to: " + dllExtractDir.getAbsolutePath());
-            List<Path> embeddedDlls = extractEmbeddedDlls();
+            PayloadInstaller.Result payload = extractEmbeddedDlls();
             
-            if (embeddedDlls.isEmpty()) {
+            if (payload.dlls().isEmpty()) {
                 log("[" + PROJECT_NAME + "] No embedded DLLs found - exiting");
                 closeLogging();
                 return 1;
             }
 
-            log("[" + PROJECT_NAME + "] Found " + embeddedDlls.size() + " embedded DLL(s):");
-            for (Path dll : embeddedDlls) {
-                log("[" + PROJECT_NAME + "]   - " + dll.getFileName());
-            }
-
-            // Separate logger DLL from other DLLs (inject logger first)
-            Path loggerDll = null;
-            List<Path> otherDlls = new ArrayList<Path>();
-            for (Path dll : embeddedDlls) {
-                if (dll.getFileName().toString().equalsIgnoreCase(LOGGER_DLL_NAME)) {
-                    loggerDll = dll;
-                } else {
-                    otherDlls.add(dll);
-                }
-            }
-
-            // Get our own PID to exclude ourselves
             int ourPid = ProcessUtils.getCurrentProcessId();
-            int ourParentPid = ProcessUtils.getParentProcessId(ourPid);
             log("[" + PROJECT_NAME + "] Our PID: " + ourPid);
-            log("[" + PROJECT_NAME + "] Parent PID: " + ourParentPid);
+            log("[" + PROJECT_NAME + "] Parent PID: " + ProcessUtils.getParentProcessId(ourPid));
             log("[" + PROJECT_NAME + "] Launcher PID: " + (launcher != null ? String.valueOf(launcher.processId) : "unknown"));
 
             // Poll for a Java process whose working directory matches one of
@@ -3965,139 +4031,39 @@ public class Main {
             // in the application's device dispatch chain.
             long startTime = System.currentTimeMillis();
             WatcherTurn turn = takeWatcherTurn();
-            int javaProcessId = 0;
-            Set<Integer> checkedPids = new java.util.HashSet<Integer>(); // PIDs whose cwd doesn't match
-
+            int javaProcessId;
+            GameFinder finder = new GameFinder(targetDirs, thisInstId, launchTime,
+                message -> log("[" + PROJECT_NAME + "] " + message));
             int pollCount = 0;
-            Set<Integer> previousPids = null;
 
-            while (javaProcessId == 0) {
+            while (true) {
                 if (turn.isOver()) {
                     log("[" + PROJECT_NAME + "] Stopped by a newer launch or the installer");
                     closeLogging();
                     return 1;
                 }
 
-                List<ProcessUtils.ProcessInfo> currentProcs = ProcessUtils.findJavaLeafProcesses();
-                Set<Integer> currentPids = new java.util.HashSet<Integer>();
-                for (ProcessUtils.ProcessInfo proc : currentProcs) {
-                    currentPids.add(proc.processId);
-                }
-                // The wait can last long enough for the game to be given the ID of a process checked earlier.
-                checkedPids.retainAll(currentPids);
-                // Polls that find nothing new are not logged, or a long download would fill the log.
-                boolean logPoll = !currentPids.equals(previousPids);
-                previousPids = currentPids;
-                if (logPoll) {
-                    log("[" + PROJECT_NAME + "] Poll #" + (pollCount + 1) + ": found " + currentProcs.size() + " Java leaf process(es)");
-                }
-
-                for (ProcessUtils.ProcessInfo proc : currentProcs) {
-                    if (logPoll) {
-                        log("[" + PROJECT_NAME + "] Inspecting PID " + proc.processId + " (" + proc.exeName + ")");
-                    }
-
-                    // Skip ourselves
-                    if (proc.processId == ourPid) {
-                        if (logPoll) {
-                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (this watcher process)");
-                        }
-                        continue;
-                    }
-
-                    // Skip launcher parent process. It has usually exited by now, so the game may have been
-                    // given its process ID.
-                    if (ourParentPid != 0 && proc.processId == ourParentPid && ProcessUtils.isChildOf(ourPid, ourParentPid)) {
-                        if (logPoll) {
-                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (launcher parent process)");
-                        }
-                        continue;
-                    }
-
-                    // Skip PIDs we've already verified don't match
-                    if (checkedPids.contains(proc.processId)) {
-                        if (logPoll) {
-                            log("[" + PROJECT_NAME + "] Skipping PID " + proc.processId + " (already checked and not a target)");
-                        }
-                        continue;
-                    }
-
-                    String procCmdLine = ProcessUtils.getProcessCommandLine(proc.processId);
-
-                    // Check working directory for this process
-                    String procCwd = ProcessUtils.getProcessWorkingDirectory(proc.processId);
-                    if (logPoll) {
-                        log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(raw)='" + procCwd + "'");
-                    }
-
-                    String normalizedProcCwd = normalizePathForCompare(procCwd);
-                    if (logPoll) {
-                        log("[" + PROJECT_NAME + "] PID " + proc.processId + " cwd(normalized)='" + normalizedProcCwd + "'");
-                    }
-                    if (!normalizedProcCwd.isEmpty() && isTargetDirectory(targetDirs, procCwd)) {
-                        String procInstId = ProcessUtils.getProcessEnvVar(proc.processId, "INST_ID");
-                        boolean instIdMismatch = !thisInstId.isEmpty() && !procInstId.isEmpty() && !thisInstId.equals(procInstId);
-                        if (instIdMismatch) {
-                            log("[" + PROJECT_NAME + "] PID " + proc.processId + " rejected (INST_ID mismatch)");
-                            checkedPids.add(proc.processId);
-                            continue;
-                        }
-
-                        if (!isLikelyMinecraftCommandLine(procCmdLine)) {
-                            log("[" + PROJECT_NAME + "] PID " + proc.processId + " rejected (not a Minecraft-like JVM command line)");
-                            checkedPids.add(proc.processId);
-                            continue;
-                        }
-
-                        ProcessUtils.JavaExecutableKind executableKind =
-                            ProcessUtils.classifyJavaExecutable(proc.processId);
-                        if (executableKind == ProcessUtils.JavaExecutableKind.WRAPPER) {
-                            if (logPoll) {
-                                log("[" + PROJECT_NAME + "] PID " + proc.processId +
-                                    " deferred (Java launcher shim; waiting for its JVM child)");
-                            }
-                            continue;
-                        }
-                        if (executableKind == ProcessUtils.JavaExecutableKind.UNKNOWN) {
-                            log("[" + PROJECT_NAME + "] PID " + proc.processId +
-                                " has an unrecognised Java executable layout; retaining legacy leaf fallback");
-                        }
-
-                        log("[" + PROJECT_NAME + "] Found matching process: PID " + proc.processId + " (" + proc.exeName + ") with cwd=" + procCwd);
-                        javaProcessId = proc.processId;
-                        break;
-                    } else if (!normalizedProcCwd.isEmpty()) {
-                        // Working directory doesn't match - remember we checked it
-                        log("[" + PROJECT_NAME + "] PID " + proc.processId + " has cwd='" + procCwd + "' (not a match)");
-                        checkedPids.add(proc.processId);
-                    }
-                    // If procCwd is empty, the process might still be initializing - check again next cycle
-                }
-
+                javaProcessId = finder.find();
                 pollCount++;
-
-                if (pollCount % 10 == 0) {
-                    log("[" + PROJECT_NAME + "] Still searching... poll #" + pollCount + ", elapsed: " + ((System.currentTimeMillis() - startTime) / 1000) + "s");
-                    log("[" + PROJECT_NAME + "] Java processes: " + currentProcs.size() + ", already checked: " + checkedPids.size());
-                }
-
                 if (javaProcessId != 0) {
                     // The first snapshot can catch a javaw.exe shim just
                     // before it creates its child. Take a fresh snapshot
                     // immediately before injection; this avoids the former
                     // window wait without ever attaching to a parent wrapper.
-                    if (ProcessUtils.isJavaLeafProcess(javaProcessId)) {
+                    if (ProcessUtils.isStillTheJvm(javaProcessId)) {
                         break;
                     }
                     log("[" + PROJECT_NAME + "] PID " + javaProcessId +
-                        " spawned a child before injection; rescanning for the real JVM");
-                    javaProcessId = 0;
-                    checkedPids.clear();
+                        " ended or started another JVM before injection; rescanning");
+                }
+
+                if (pollCount % 10 == 0) {
+                    log("[" + PROJECT_NAME + "] Still searching... poll #" + pollCount + ", elapsed: "
+                        + ((System.currentTimeMillis() - startTime) / 1000) + "s, Java processes: " + finder.javaProcessCount());
                 }
 
                 if (!shouldKeepWaiting(System.currentTimeMillis() - startTime, launcher)) {
                     log("[" + PROJECT_NAME + "] Timeout waiting for Java process in instance directories");
-                    log("[" + PROJECT_NAME + "] Checked " + checkedPids.size() + " processes, none matched");
                     closeLogging();
                     return 1;
                 }
@@ -4105,51 +4071,100 @@ public class Main {
                 sleep(pollIntervalMs(System.currentTimeMillis() - startTime));
             }
 
-            log("[" + PROJECT_NAME + "] Target identified; injecting immediately without waiting for a window.");
+            Long gameCreated = ProcessUtils.getProcessCreationTime(javaProcessId);
             // Never log the target's command line: it can contain the player's access token.
+            log("[" + PROJECT_NAME + "] Target identified; injecting immediately without waiting for a window. Age of the game: "
+                + (gameCreated == null ? "unknown" : ProcessUtils.ageMs(gameCreated) + " ms"));
 
-            // Inject logger DLL first
-            int successCount = 0;
-            int totalCount = embeddedDlls.size();
-
-            if (loggerDll != null) {
-                log("[" + PROJECT_NAME + "] Injecting logger DLL first: " + loggerDll.getFileName());
-                log("[" + PROJECT_NAME + "] DLL path: " + loggerDll.toAbsolutePath());
-                log("[" + PROJECT_NAME + "] DLL size: " + loggerDll.toFile().length() + " bytes");
-                
-                DllInjector.InjectionResult result = DllInjector.injectDllWithResult(javaProcessId, loggerDll);
-                if (result.success) {
-                    log("[" + PROJECT_NAME + "] Logger DLL injected successfully");
-                    successCount++;
-                } else {
-                    log("[" + PROJECT_NAME + "] Failed to inject logger DLL: " + result.error);
-                    log("[" + PROJECT_NAME + "] Error code: " + result.errorCode);
-                }
+            boolean complete = injectPayload(javaProcessId, payload);
+            if (complete && gameCreated != null) {
+                injectRestartedGame(finder, new ProcessUtils.ProcessIdentity(javaProcessId, gameCreated), gameCreated, payload, turn);
             }
-
-            // Inject other DLLs
-            log("[" + PROJECT_NAME + "] Injecting remaining DLLs...");
-            for (Path dll : otherDlls) {
-                log("[" + PROJECT_NAME + "] Injecting: " + dll.getFileName());
-                DllInjector.InjectionResult result = DllInjector.injectDllWithResult(javaProcessId, dll);
-                if (result.success) {
-                    log("[" + PROJECT_NAME + "] Injected successfully: " + dll.getFileName());
-                    successCount++;
-                } else {
-                    log("[" + PROJECT_NAME + "] Failed to inject " + dll.getFileName() + ": " + result.error);
-                    log("[" + PROJECT_NAME + "] Error code: " + result.errorCode);
-                }
-            }
-
-            log("[" + PROJECT_NAME + "] Injection complete: " + successCount + "/" + totalCount + " DLLs injected");
             closeLogging();
-            return successCount == totalCount ? 0 : 1;
+            return complete ? 0 : 1;
         } catch (Throwable t) {
             log("[" + PROJECT_NAME + "] FATAL watcher error: " + t.getClass().getName() + ": " + t.getMessage());
             logThrowable(t);
+            if (t instanceof LinkageError) {
+                log("[" + PROJECT_NAME + "] Java could not load a helper DLL. The EXE version of " + PROJECT_NAME + " does not need it.");
+            }
             closeLogging();
             return 1;
         }
+    }
+
+    /** Returns whether every DLL that belongs to this version is now in the game. */
+    private static boolean injectPayload(int processId, PayloadInstaller.Result payload) {
+        if (!payload.isUnchanged()) {
+            log("[" + PROJECT_NAME + "] The DLL files were changed during the wait; extracting them again");
+            PayloadInstaller.Result again = extractEmbeddedDlls();
+            if (!again.dlls().isEmpty()) {
+                payload = again;
+            }
+        }
+
+        // The logger DLL has to be first.
+        List<Path> dlls = new ArrayList<Path>();
+        for (Path dll : payload.dlls()) {
+            dlls.add(dll.getFileName().toString().equalsIgnoreCase(LOGGER_DLL_NAME) ? 0 : dlls.size(), dll);
+        }
+
+        int successCount = 0;
+        for (Path dll : dlls) {
+            log("[" + PROJECT_NAME + "] Injecting: " + dll.toAbsolutePath() + " (" + dll.toFile().length() + " bytes)");
+            // The game soon creates its Vulkan device, so do not hold up the other DLLs for the logger.
+            int waitMs = dll.getFileName().toString().equalsIgnoreCase(LOGGER_DLL_NAME) ? 300 : 3000;
+            DllInjector.InjectionResult result = DllInjector.injectDllWithResult(processId, dll, waitMs,
+                message -> log("[" + PROJECT_NAME + "] " + dll.getFileName() + ": " + message));
+            if (result.success) {
+                log("[" + PROJECT_NAME + "] Injected successfully: " + dll.getFileName());
+                successCount++;
+            } else {
+                log("[" + PROJECT_NAME + "] Failed to inject " + dll.getFileName() + ": " + result.error);
+                log("[" + PROJECT_NAME + "] Error code: " + result.errorCode);
+            }
+            if (result.gameExited) {
+                log("[" + PROJECT_NAME + "] The game has ended, so nothing more is injected");
+                break;
+            }
+        }
+
+        for (String name : payload.missingDlls()) {
+            log("[" + PROJECT_NAME + "] " + name + " could not be extracted, so it is not in the game");
+        }
+        int totalCount = payload.dlls().size() + payload.missingDlls().size();
+        log("[" + PROJECT_NAME + "] Injection complete: " + successCount + "/" + totalCount + " DLLs injected");
+        return successCount == totalCount;
+    }
+
+    /**
+     * Mods such as lwjgl3ify and Cleanroom Relauncher restart the game in a second JVM, which needs the DLLs too.
+     * Ends early when the game has ended or a newer launch takes over.
+     */
+    private static void injectRestartedGame(GameFinder finder, ProcessUtils.ProcessIdentity game, long gameCreated,
+                                            PayloadInstaller.Result payload, WatcherTurn turn) {
+        log("[" + PROJECT_NAME + "] Watching for " + RESTART_WAIT_SECONDS + " s in case a mod restarts the game in another JVM");
+        long end = System.nanoTime() + RESTART_WAIT_SECONDS * 1_000_000_000L;
+        finder.lookForRestart(gameCreated);
+        boolean exited = false;
+        while (System.nanoTime() < end) {
+            sleep(LONG_WAIT_POLL_INTERVAL_MS);
+            if (turn.isOver()) {
+                log("[" + PROJECT_NAME + "] Stopped by a newer launch or the installer");
+                return;
+            }
+            if (!exited && !game.isRunning()) {
+                exited = true;
+                end = Math.min(end, System.nanoTime() + RESTART_WAIT_AFTER_EXIT_SECONDS * 1_000_000_000L);
+            }
+            int processId = finder.find();
+            if (processId != 0 && ProcessUtils.isStillTheJvm(processId)) {
+                log("[" + PROJECT_NAME + "] The game was restarted in another JVM");
+                injectPayload(processId, payload);
+                return;
+            }
+        }
+        log("[" + PROJECT_NAME + "] Watcher finished");
     }
 
     // The launcher and Java can name one folder differently when a junction or symlink leads to it.
@@ -4204,8 +4219,9 @@ public class Main {
     /**
      * Extract all embedded DLLs from the JAR's dlls/ resource folder.
      */
-    private static List<Path> extractEmbeddedDlls() {
+    private static PayloadInstaller.Result extractEmbeddedDlls() {
         Map<String, byte[]> payloads = new LinkedHashMap<String, byte[]>();
+        Set<String> expected = new LinkedHashSet<String>();
         File dllDir = getEmbeddedDllExtractDir();
 
         try {
@@ -4244,6 +4260,7 @@ public class Main {
                             continue;
                         }
                         
+                        expected.add(installedPayloadName(dllName));
                         InputStream in = jar.getInputStream(entry);
                         try {
                             payloads.put(installedPayloadName(dllName), readFully(in));
@@ -4259,22 +4276,17 @@ public class Main {
             log("[" + PROJECT_NAME + "] Error reading embedded DLLs: " + e);
         }
 
-        return installPayloads(dllDir, payloads);
+        return installPayloads(dllDir, payloads, expected);
     }
 
-    private static List<Path> installPayloads(File dllDir, Map<String, byte[]> payloads) {
-        List<Path> dlls = new ArrayList<Path>();
+    private static PayloadInstaller.Result installPayloads(File dllDir, Map<String, byte[]> payloads, Set<String> expected) {
         PayloadInstaller.Result result = PayloadInstaller.install(dllDir.toPath(), payloads);
         for (String error : result.errors) {
             log("[" + PROJECT_NAME + "] " + error);
         }
+        result.expected.addAll(expected);
         log("[" + PROJECT_NAME + "] Using payload files in: " + result.directory);
-        for (Path path : result.installed) {
-            if (path.getFileName().toString().toLowerCase().endsWith(".dll")) {
-                dlls.add(path);
-            }
-        }
-        return dlls;
+        return result;
     }
 
     private static byte[] readFully(InputStream in) throws IOException {
@@ -4320,7 +4332,7 @@ public class Main {
     /**
      * Extract DLLs from classpath (when not running from JAR).
      */
-    private static List<Path> extractDllsFromClasspath(File dllDir) {
+    private static PayloadInstaller.Result extractDllsFromClasspath(File dllDir) {
         Map<String, byte[]> payloads = new LinkedHashMap<String, byte[]>();
         
         // Try to get DLLs from classpath
@@ -4341,7 +4353,7 @@ public class Main {
             }
         }
         
-        return installPayloads(dllDir, payloads);
+        return installPayloads(dllDir, payloads, payloads.keySet());
     }
 
     private static String getJarPath() throws URISyntaxException {
@@ -4431,16 +4443,36 @@ public class Main {
         for (String entry : MINECRAFT_COMMAND_LINE_MARKERS) {
             if (lower.contains(entry)) return true;
         }
-        // Forge and NeoForge changed their main classes several times. Their installers and servers use the same
-        // packages, but only the game client gets an access token.
         List<String> args = Arrays.asList(Shell32Util.CommandLineToArgv(lower));
         for (String arg : args) {
-            if (arg.startsWith("net.minecraftforge.") || arg.startsWith("net.neoforged.")) {
+            if (isModLoaderClass(arg)) {
                 return args.contains("--accesstoken");
             }
         }
         return false;
     }
+
+    private static boolean isModLoaderClass(String arg) {
+        for (String prefix : MOD_LOADER_PACKAGES) {
+            if (arg.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    /** For a class in lower case. */
+    static boolean isMinecraftMainClass(String name) {
+        return Arrays.asList(MINECRAFT_COMMAND_LINE_MARKERS).contains(name) || isModLoaderClass(name);
+    }
+
+    // These changed their main classes several times. Their installers and servers use the same packages, but only
+    // the game client gets an access token.
+    private static final String[] MOD_LOADER_PACKAGES = {
+        "net.minecraftforge.",
+        "net.neoforged.",
+        "com.gtnewhorizons.retrofuturabootstrap.",
+        "com.cleanroommc.",
+        "top.outlands.foundation.",
+    };
 
     // Keep in step with LauncherSupport::isMinecraft in common/launcher_support.h.
     private static final String[] MINECRAFT_COMMAND_LINE_MARKERS = {
@@ -4488,7 +4520,8 @@ public class Main {
     }
 
     /**
-     * Truncate (clear) log files at startup so each run begins with a fresh log.
+     * Truncate (clear) log files at startup so each run begins with a fresh log. The previous injector.log is
+     * kept as injector.log.old.
      *
      * Best-effort: failures are ignored (e.g. file locked by another process).
      */
@@ -4502,9 +4535,23 @@ public class Main {
             // watcher-stdio.log is in the working directory we launch the watcher from.
             File watcherStdioLog = new File(workingDir, "watcher-stdio.log");
 
+            keepOldLog(injectorLog);
             truncateFileBestEffort(injectorLog);
             truncateFileBestEffort(watcherStdioLog);
         } catch (Throwable ignored) {
+            // ignore
+        }
+    }
+
+    // Copied and not renamed, because an earlier watcher can still have the file open.
+    static void keepOldLog(File log) {
+        try {
+            // Version 1.5.2 and earlier logged the game's command line, which can hold the account's access token.
+            if (log.length() > 0
+                && !new String(Files.readAllBytes(log.toPath()), StandardCharsets.ISO_8859_1).contains("Target command line:")) {
+                Files.copy(log.toPath(), new File(log.getPath() + ".old").toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | RuntimeException ignored) {
             // ignore
         }
     }
