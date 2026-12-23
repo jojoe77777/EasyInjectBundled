@@ -48,6 +48,12 @@ The stand-in has its own EXE name, so a real Prism or MultiMC is not closed. The
 and reinstall tests briefly create the folders `EasyInject-update-test-<pid>` and
 `EasyInjectBundled` in `%USERPROFILE%\.config`. These local tests do not claim to replace a live launcher/game test on ARM64.
 
+The watcher game suites run the real watcher against copies of the test program named
+`java.exe` that only wait, with two system DLLs as the payload. They cover an older game that
+still runs, helper processes, a restarted game, files that change during the wait, a missing
+DLL, 32-bit Java, a JAR watcher that takes over, and the log kept from the previous launch.
+They briefly create the folder `EasyInject-watcher-test-<pid>` in `%USERPROFILE%\.config`.
+
 After packaging, run `verify-packaging.ps1` against the compatibility and reduced
 JARs/EXEs. Installer GUI validation should also use a backed-up instance: install,
 reinstall, overwrite an existing external command, uninstall, and

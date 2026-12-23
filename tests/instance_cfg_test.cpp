@@ -42,7 +42,10 @@ int main() {
         const Lines overrideOnly = {"[General]", enable, "name=1.16.1"};
         check("uninstall without a command changes nothing", InstanceCfg::update(overrideOnly, ""), overrideOnly);
         check("uninstall untouched config", InstanceCfg::update(fresh, ""), fresh);
-        std::cout << "14 instance.cfg regression cases passed\n";
+        const Lines jar = {"[General]", R"(PreLaunchCommand=\"$INST_JAVA\" -jar \"../.minecraft/Toolscreen.jar\")", enable, "name=1.16.1"};
+        check("the EXE replaces the relative command of the JAR", InstanceCfg::update(jar, command), {"[General]", pre, enable, "name=1.16.1"});
+        check("the EXE removes the relative command of the JAR", InstanceCfg::update(jar, ""), {"[General]", "name=1.16.1"});
+        std::cout << "16 instance.cfg regression cases passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "Failed: " << error.what() << '\n';

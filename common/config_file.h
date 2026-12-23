@@ -20,7 +20,7 @@ inline bool replaceFile(const wchar_t* from, const wchar_t* to) {
 inline void write(const std::filesystem::path& path, const std::string& text) {
     wchar_t temporary[MAX_PATH];
     if (!GetTempFileNameW(path.parent_path().wstring().c_str(), L"eic", 0, temporary))
-        throw std::runtime_error("Cannot create temporary config file");
+        throw std::runtime_error("Cannot create temporary config file (Windows error " + std::to_string(GetLastError()) + ")");
     try {
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         output.exceptions(std::ios::badbit | std::ios::failbit);

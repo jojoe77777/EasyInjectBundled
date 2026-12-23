@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <psapi.h>
 #include <tlhelp32.h>
 #include <algorithm>
 #include <optional>
@@ -28,6 +29,16 @@ inline std::vector<Process> snapshot() {
     return processes;
 }
 
+// Only the IDs, which is much cheaper than a snapshot. Empty if they cannot be read.
+inline std::vector<DWORD> ids() {
+    std::vector<DWORD> ids(16384);
+    const DWORD capacity = static_cast<DWORD>(ids.size() * sizeof(DWORD));
+    DWORD size = 0;
+    if (!K32EnumProcesses(ids.data(), capacity, &size) || size == capacity) size = 0;
+    ids.resize(size / sizeof(DWORD));
+    return ids;
+}
+
 inline std::optional<ULONGLONG> creationTime(DWORD id) {
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
     if (!process) return std::nullopt;
@@ -38,13 +49,15 @@ inline std::optional<ULONGLONG> creationTime(DWORD id) {
     return (static_cast<ULONGLONG>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
 }
 
-inline bool startedWithin(DWORD id, ULONGLONG milliseconds) {
-    const auto created = creationTime(id);
-    if (!created) return false;
+inline ULONGLONG now() {
     FILETIME time{};
     GetSystemTimeAsFileTime(&time);
-    const ULONGLONG now = (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-    return now >= *created && now - *created < milliseconds * 10000;
+    return (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+inline bool startedWithin(DWORD id, ULONGLONG milliseconds) {
+    const auto created = creationTime(id);
+    return created && now() >= *created && now() - *created < milliseconds * 10000;
 }
 
 // Windows keeps a process's parent ID after the parent exits and then reuses that ID, so a new game can
@@ -70,16 +83,18 @@ inline bool isRunning(DWORD id, ULONGLONG created) {
 
 inline bool isChildOf(DWORD child, DWORD parent) { return isChildOf(child, parent, creationTime); }
 
-// Windows starts conhost.exe as a child of every console program, such as java.exe.
-template <typename CreationTime>
-bool hasChild(const std::vector<Process>& processes, DWORD parent, CreationTime&& timeOf) {
-    return std::any_of(processes.begin(), processes.end(), [&](const Process& process) {
-        return process.parentId == parent && _wcsicmp(process.exeName.c_str(), L"conhost.exe") != 0 &&
-            isChildOf(process.id, parent, timeOf);
-    });
+inline bool isJava(const std::wstring& exeName) {
+    return _wcsicmp(exeName.c_str(), L"java.exe") == 0 || _wcsicmp(exeName.c_str(), L"javaw.exe") == 0;
 }
 
-inline bool hasChild(const std::vector<Process>& processes, DWORD parent) {
-    return hasChild(processes, parent, creationTime);
+// Oracle's javapath java.exe and relauncher mods run the game in a second java process. Other children, such as the
+// console host or a helper that a mod started, say nothing about the parent. Returns 0 if there is no such child.
+template <typename IsGame, typename CreationTime>
+DWORD findGameChild(const std::vector<Process>& processes, DWORD parent, IsGame&& isGame, CreationTime&& timeOf) {
+    const auto child = std::find_if(processes.begin(), processes.end(), [&](const Process& process) {
+        return process.parentId == parent && isJava(process.exeName) && isChildOf(process.id, parent, timeOf) &&
+            isGame(process.id);
+    });
+    return child == processes.end() ? 0 : child->id;
 }
 }

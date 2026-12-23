@@ -38,14 +38,50 @@ static void testInjectDll(HANDLE process, DWORD id, const std::filesystem::path 
     CloseHandle(thread);
 }
 
+static void testSecondAttempt(HANDLE process, DWORD id, const std::filesystem::path &root) {
+    const auto log = root / L"attempts.log", dll = root / L"held.dll";
+    wchar_t system[MAX_PATH];
+    GetSystemDirectoryW(system, MAX_PATH);
+    fs::copy_file(fs::path(system) / L"version.dll", dll);
+    initLogging(log, false);
+    const auto start = GetTickCount64();
+    const auto broken = loadIntoGame(id, root / L"broken.dll");
+    require(!broken.success && broken.canRetry && !broken.gameExited && GetTickCount64() - start < 2000, "a broken DLL fails without a long wait");
+    const auto hold = [&] { return CreateFileW(dll.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
+    HANDLE held = hold();
+    const auto blocked = loadIntoGame(id, dll);
+    require(!blocked.success && blocked.error.find("Windows error 32") != std::string::npos, "the log says that the file is in use");
+    std::thread release([&] { Sleep(500); CloseHandle(held); });
+    const auto loaded = loadIntoGame(id, dll);
+    release.join();
+    require(loaded.success && DllInjector::findRemoteModule(process, L"held.dll") != 0, "a DLL that was in use for a moment is loaded");
+    closeLogging();
+    std::ifstream file(log);
+    const std::string text(std::istreambuf_iterator<char>(file), {});
+    require(text.find("First attempt failed: broken.dll") != std::string::npos, "the second attempt is logged");
+}
+
+// Must be the last test, because it ends the process.
+static void testExitDuringLoad(HANDLE process) {
+    HANDLE thread = CreateRemoteThread(process, nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitThread")), nullptr, CREATE_SUSPENDED, nullptr);
+    require(thread != nullptr, "create a suspended thread");
+    TerminateProcess(process, 0xC0000005);
+    bool finished = false;
+    const auto result = DllInjector::waitForLoad(process, thread, L"winmm.dll", 10000, finished);
+    CloseHandle(thread);
+    require(!result.success && result.gameExited && !result.canRetry && result.error.find("0xC0000005") != std::string::npos,
+            "a game that exits during the load is not a success");
+}
+
 // ping.exe stands in for java.exe: it runs from the given folder and never loads jvm.dll.
 static void testJavaShim(const std::filesystem::path &root) {
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
-    const wchar_t *folders[] = {L"javapath", L"bin"};
-    PROCESS_INFORMATION processes[2]{};
-    bool pending[2]{};
-    for (int i = 0; i < 2; ++i) {
+    const wchar_t *folders[] = {L"javapath", L"bin", L"java8path"};
+    PROCESS_INFORMATION processes[3]{};
+    bool pending[3]{};
+    for (int i = 0; i < 3; ++i) {
         fs::create_directories(root / folders[i]);
         const auto exe = root / folders[i] / L"javaw.exe";
         fs::copy_file(fs::path(system) / L"ping.exe", exe);
@@ -65,6 +101,7 @@ static void testJavaShim(const std::filesystem::path &root) {
     }
     require(running && pending[0] && !later, "the javapath java.exe gets a moment to start the JVM");
     require(!pending[1], "a java.exe in another folder does not wait");
+    require(pending[2], "the java8path java.exe gets the same moment");
 }
 
 int main() {
@@ -124,13 +161,16 @@ int main() {
         require(DllInjector::findRemoteModule(process, L"version.dll") != 0,
                 "the remote LoadLibraryW did not load version.dll");
         testInjectDll(process, child.dwProcessId, root);
+        testSecondAttempt(process, child.dwProcessId, root);
         testJavaShim(root);
+        testExitDuringLoad(process);
         std::cout << "remote injection lookup, load results and javapath check passed\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << "\n";
         status = 1;
     }
     TerminateProcess(child.hProcess, 0);
+    WaitForSingleObject(child.hProcess, 10000);
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
     std::error_code ignored;

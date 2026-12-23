@@ -53,11 +53,37 @@ static void testPayloads(const fs::path& root) {
     requireInstalled(PayloadInstall::install(shared, newer), shared, newer);
 }
 
+static void testExtractionErrors(const fs::path& root) {
+    const auto shared = root / L"blocked";
+    const std::vector<PayloadInstall::File> files{{L"good.dll", {1}}, {L"bad.dll", {2}}};
+    // A folder with the name of the file cannot be replaced.
+    fs::create_directories(shared / L"bad.dll");
+    fs::create_directories(shared / PayloadInstall::buildDirectoryName(files) / L"bad.dll");
+    const auto result = PayloadInstall::install(shared, files);
+    require(result.installed.size() == 1 && result.installed[0].filename() == L"good.dll", "a blocked file was reported as installed");
+    require(result.errors.size() == 2 && result.errors[1] == "Failed to extract bad.dll: Windows error 5",
+            "the message does not name the file and the Windows error");
+}
+
+static void testWaitUntilLoadable(const fs::path& root) {
+    const auto file = root / L"held.dll";
+    std::ofstream(file) << "x";
+    const auto start = GetTickCount64();
+    require(PayloadInstall::waitUntilLoadable(root / L"missing.dll", start + 5000) == ERROR_FILE_NOT_FOUND, "a missing file has no error");
+    const auto hold = [&] { return CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
+    HANDLE held = hold();
+    require(PayloadInstall::waitUntilLoadable(file, GetTickCount64() + 200) == ERROR_SHARING_VIOLATION, "a held file can be loaded");
+    std::thread release([&] { Sleep(300); CloseHandle(held); });
+    const auto error = PayloadInstall::waitUntilLoadable(file, GetTickCount64() + 5000);
+    release.join();
+    require(error == ERROR_SUCCESS && GetTickCount64() - start < 4000, "a file that was released is not used");
+}
+
 // Opens every new file for a moment, as a virus scanner does, without letting others rename it.
-static void testScannedPayloads(const fs::path& root, int holdMs) {
-    const auto shared = root / (L"scanned " + std::to_wstring(holdMs));
+static void testScannedPayloads(const fs::path& root, int holdMs, int attempt = 1) {
+    const auto shared = root / (L"scanned " + std::to_wstring(holdMs) + L" " + std::to_wstring(attempt));
     fs::create_directories(shared);
-    std::atomic<bool> done = false;
+    std::atomic<bool> started = false, done = false;
     std::atomic<int> held = 0;
     std::thread scanner([&] {
         std::set<std::wstring> seen;
@@ -65,12 +91,13 @@ static void testScannedPayloads(const fs::path& root, int holdMs) {
         const auto closeUntil = [&](ULONGLONG now) {
             open.erase(std::remove_if(open.begin(), open.end(), [&](const auto& file) { return file.second <= now && CloseHandle(file.first); }), open.end());
         };
-        while (!done) {
+        for (; !done; started = true) {
             std::error_code error;
             for (fs::recursive_directory_iterator it(shared, error), end; !error && it != end; it.increment(error)) {
-                if (it->path().extension() != L".tmp" || !seen.insert(it->path().wstring()).second) continue;
+                if (it->path().extension() != L".tmp" || seen.count(it->path().wstring())) continue;
                 HANDLE file = CreateFileW(it->path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
                 if (file == INVALID_HANDLE_VALUE) continue;
+                seen.insert(it->path().wstring());
                 ++held;
                 open.emplace_back(file, GetTickCount64() + holdMs);
             }
@@ -79,10 +106,13 @@ static void testScannedPayloads(const fs::path& root, int holdMs) {
         closeUntil(~0ull);
     });
     const std::vector<PayloadInstall::File> files{{L"layer.json", {'{', '}'}}, {L"payload.dll", std::vector<uint8_t>(8 << 20)}};
+    while (!started) Sleep(1);
     const auto result = PayloadInstall::install(shared, files);
     done = true;
     scanner.join();
     requireInstalled(result, result.directory, files);
+    // On a busy PC the files can be written while the scanner thread does not run.
+    if (held == 0 && attempt < 30) return testScannedPayloads(root, holdMs, attempt + 1);
     require(held > 0, "no new file was opened");
     // A program that keeps the files open for longer than the retries leaves only the directory of this build.
     require(holdMs > 1000 ? result.directory.parent_path() == shared : result.directory == shared, "unexpected directory for scanned files");
@@ -145,6 +175,8 @@ int wmain(int argc, wchar_t** argv) {
     try {
         fs::create_directories(root);
         testPayloads(root);
+        testExtractionErrors(root);
+        testWaitUntilLoadable(root);
         testScannedPayloads(root, 200);
         testScannedPayloads(root, 8000);
         testWatcherReleasesPipe(root, self);

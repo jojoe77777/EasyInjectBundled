@@ -131,7 +131,24 @@ int main() {
                 "Forge entry point");
         require(LauncherSupport::isMinecraft("java -cp a.jar net.neoforged.some.new.EntryPoint" + client),
                 "NeoForge entry point");
-        for (const char *other : {"java net.minecraftforge.bootstrap.ForgeBootstrap --launchTarget forge_server",
+        const std::string file = "javaw \"@C:\\Users\\a b\\Temp\\lwjgl3ify-relaunch-12.arg\"", driver = " -XX:HeapDumpPath=" + heapDump;
+        for (const std::string &game : {file, "java -cp a.jar com.gtnewhorizons.retrofuturabootstrap.MainStartOnFirstThread" + client,
+                                        "java -Xmx1G --add-opens a/b=c -cp a.jar com.cleanroommc.relauncher.wrapper.RelaunchMainWrapper" + client,
+                                        "java -cp a.jar top.outlands.foundation.boot.Foundation" + client,
+                                        "java -cp a.jar net.minecraft.client.main.Main" + client,
+                                        std::string("java -cp a.jar org.prismlauncher.EntryPoint")})
+            require(LauncherSupport::isMinecraft(game) && LauncherSupport::runsGameClass(game), game.c_str());
+        for (const std::string &helper : {"java" + driver + " -cp a.jar some.Helper net.minecraft.client.main.Main \"\"" + client,
+                                          "java" + driver + " -jar helper.jar net.minecraft.client.main.Main" + client,
+                                          std::string("java -cp a.jar net.minecraft.client.main.Main --version b")})
+            require(LauncherSupport::isMinecraft(helper) && !LauncherSupport::runsGameClass(helper), helper.c_str());
+        require(LauncherSupport::mainClass("java -cp a.jar --add-modules ALL -Dx=y -m a.b/Some.Main c") == "some.main" &&
+                    LauncherSupport::mainClass("java -jar a.jar b").empty() && LauncherSupport::mainClass(file).empty(),
+                "main class of a command line");
+        for (const char *other : {"java -cp a.jar com.gtnewhorizons.retrofuturabootstrap.Main nogui", "java -cp a.jar com.cleanroommc.some.Tool",
+                                  "java -cp a.jar top.outlands.foundation.boot.Foundation nogui", "java @java9args.txt -jar server.jar",
+                                  "javaw -cp a.jar me.eigenraven.lwjgl3ify.relauncherstub.RelauncherStubMain 1 true javaw C:/lwjgl3ify-relaunch-1.arg",
+                                  "java net.minecraftforge.bootstrap.ForgeBootstrap --launchTarget forge_server",
                                   "java -cp a.jar net.minecraftforge.installer.SimpleInstaller --installServer",
                                   "java -cp a.jar net.neoforged.some.new.Server --gameDir .", "java -jar neoforge-installer.jar",
                                   "java @libraries/net/neoforged/neoforge/win_args.txt nogui",

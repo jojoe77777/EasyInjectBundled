@@ -140,23 +140,65 @@ inline bool isAtLauncher(const std::string &command) {
     }
     return false;
 }
-inline bool isMinecraft(const std::string &command) {
-    auto args = arguments(lower(command));
+inline bool has(const std::vector<std::string> &args, const char *arg) {
+    return std::find(args.begin(), args.end(), arg) != args.end();
+}
+// The class that java runs, in lower case. Empty if the command line does not name it, as with -jar.
+inline std::string mainClass(const std::string &command) {
+    const auto args = arguments(lower(command));
+    const std::vector<std::string> optionsWithValue = {
+        "-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path", "--add-modules",
+        "--limit-modules", "--add-reads", "--add-exports", "--add-opens", "--patch-module", "--enable-native-access"};
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "-jar")
+            return {};
+        if ((args[i] == "-m" || args[i] == "--module") && i + 1 < args.size())
+            return args[i + 1].substr(args[i + 1].find('/') + 1);
+        if (has(optionsWithValue, args[i].c_str()))
+            ++i;
+        else if (args[i].rfind("-", 0) != 0 && args[i].rfind("@", 0) != 0)
+            return args[i];
+    }
+    return {};
+}
+inline bool hasGameClass(const std::vector<std::string> &args) {
     for (const auto *entry :
          {"org.prismlauncher.entrypoint", "org.multimc.entrypoint", "net.minecraft.client.main.main",
           "net.fabricmc.loader.impl.launch.knot.knotclient", "net.fabricmc.loader.launch.knot.knotclient",
           "org.quiltmc.loader.impl.launch.knot.knotclient",
           "net.minecraft.launchwrapper.launch", "cpw.mods.modlauncher.launcher",
           "cpw.mods.bootstraplauncher.bootstraplauncher"}) {
-        if (std::find(args.begin(), args.end(), entry) != args.end())
+        if (has(args, entry))
             return true;
     }
     // Forge and NeoForge changed their main classes several times. Their installers and servers use the same packages,
-    // but only the game client gets an access token.
+    // but only the game client gets an access token. The others are loaders that replace an old Forge.
     const bool isForge = std::any_of(args.begin(), args.end(), [](const std::string &arg) {
-        return arg.rfind("net.minecraftforge.", 0) == 0 || arg.rfind("net.neoforged.", 0) == 0;
+        for (const auto *package : {"net.minecraftforge.", "net.neoforged.", "com.gtnewhorizons.retrofuturabootstrap.",
+                                    "com.cleanroommc.", "top.outlands.foundation."})
+            if (arg.rfind(package, 0) == 0)
+                return true;
+        return false;
     });
-    if (isForge && std::find(args.begin(), args.end(), "--accesstoken") != args.end())
+    return isForge && has(args, "--accesstoken");
+}
+// lwjgl3ify restarts the game with all arguments, including the main class, in a file.
+inline bool hasRestartFile(const std::vector<std::string> &args) {
+    return std::any_of(args.begin(), args.end(), [](const std::string &arg) {
+        return arg.rfind("@", 0) == 0 && arg.substr(arg.find_last_of("/\\@") + 1).rfind("lwjgl3ify-relaunch-", 0) == 0;
+    });
+}
+// Stricter than isMinecraft: programs that mods start can have the game's Java options or its class as an argument.
+inline bool runsGameClass(const std::string &command) {
+    const auto args = arguments(lower(command));
+    const auto main = mainClass(command);
+    const bool isLauncherEntry = main == "org.prismlauncher.entrypoint" || main == "org.multimc.entrypoint";
+    return hasRestartFile(args) ||
+           ((isLauncherEntry || has(args, "--accesstoken")) && hasGameClass({main, "--accesstoken"}));
+}
+inline bool isMinecraft(const std::string &command) {
+    const auto args = arguments(lower(command));
+    if (hasGameClass(args) || hasRestartFile(args))
         return true;
     // Launchers pass this to every Minecraft version, whatever its mod loader is.
     return std::any_of(args.begin(), args.end(), [](const std::string &arg) {

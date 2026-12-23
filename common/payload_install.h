@@ -23,6 +23,10 @@ struct Result {
     std::vector<std::filesystem::path> installed;
     std::vector<std::string> errors;
 };
+struct Dlls {
+    std::vector<std::filesystem::path> paths;
+    std::vector<std::string> missing; // Bundled DLLs that could not be extracted.
+};
 
 inline bool matches(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -55,10 +59,30 @@ inline void writeNamedFile(const std::filesystem::path& path, const std::vector<
     try {
         writeFile(path, data);
     } catch (const std::exception&) {
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
-        output.exceptions(std::ios::badbit | std::ios::failbit);
-        output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        output.close();
+        HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD written = 0;
+        const bool ok = file != INVALID_HANDLE_VALUE &&
+            WriteFile(file, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size();
+        const DWORD error = GetLastError();
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (!ok) throw std::runtime_error("Windows error " + std::to_string(error));
+    }
+}
+
+// Tries to open a DLL as Windows does to load it, and waits while another program, such as a virus scanner, does not
+// share it. Returns the Windows error, or 0.
+inline DWORD waitUntilLoadable(const std::filesystem::path& dll, ULONGLONG deadline) {
+    for (;;) {
+        HANDLE file = CreateFileW(dll.c_str(), GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            return ERROR_SUCCESS;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_SHARING_VIOLATION || GetTickCount64() >= deadline) return error;
+        Sleep(50);
     }
 }
 
@@ -77,7 +101,14 @@ inline bool tryInstallAll(const std::filesystem::path& directory, const std::vec
                 return false;
             }
         }
-        for (const auto* file : outdated) writeFile(directory / file->name, file->data);
+        for (const auto* file : outdated) {
+            try {
+                writeFile(directory / file->name, file->data);
+            } catch (const std::exception& error) {
+                reason = std::filesystem::path(file->name).u8string() + ": " + error.what();
+                return false;
+            }
+        }
         return true;
     } catch (const std::exception& error) {
         reason = error.what();
@@ -120,7 +151,7 @@ inline Result install(const std::filesystem::path& sharedDirectory, const std::v
             if (!matches(path, file.data)) writeNamedFile(path, file.data);
             result.installed.push_back(path);
         } catch (const std::exception& error) {
-            result.errors.push_back("Failed to extract a bundled file: " + std::string(error.what()));
+            result.errors.push_back("Failed to extract " + path.filename().u8string() + ": " + error.what());
         }
     }
     return result;
