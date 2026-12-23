@@ -1,8 +1,12 @@
 #define NOMINMAX
 #include "../common/payload_install.h"
 #include "../common/watcher_process.h"
+#include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <iterator>
+#include <set>
+#include <thread>
 
 namespace fs = std::filesystem;
 static void require(bool pass, const char* message) { if (!pass) throw std::runtime_error(message); }
@@ -47,6 +51,41 @@ static void testPayloads(const fs::path& root) {
     requireInstalled(PayloadInstall::install(shared, newer), other.directory, newer);
     FreeLibrary(loaded);
     requireInstalled(PayloadInstall::install(shared, newer), shared, newer);
+}
+
+// Opens every new file for a moment, as a virus scanner does, without letting others rename it.
+static void testScannedPayloads(const fs::path& root, int holdMs) {
+    const auto shared = root / (L"scanned " + std::to_wstring(holdMs));
+    fs::create_directories(shared);
+    std::atomic<bool> done = false;
+    std::atomic<int> held = 0;
+    std::thread scanner([&] {
+        std::set<std::wstring> seen;
+        std::vector<std::pair<HANDLE, ULONGLONG>> open;
+        const auto closeUntil = [&](ULONGLONG now) {
+            open.erase(std::remove_if(open.begin(), open.end(), [&](const auto& file) { return file.second <= now && CloseHandle(file.first); }), open.end());
+        };
+        while (!done) {
+            std::error_code error;
+            for (fs::recursive_directory_iterator it(shared, error), end; !error && it != end; it.increment(error)) {
+                if (it->path().extension() != L".tmp" || !seen.insert(it->path().wstring()).second) continue;
+                HANDLE file = CreateFileW(it->path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (file == INVALID_HANDLE_VALUE) continue;
+                ++held;
+                open.emplace_back(file, GetTickCount64() + holdMs);
+            }
+            closeUntil(GetTickCount64());
+        }
+        closeUntil(~0ull);
+    });
+    const std::vector<PayloadInstall::File> files{{L"layer.json", {'{', '}'}}, {L"payload.dll", std::vector<uint8_t>(8 << 20)}};
+    const auto result = PayloadInstall::install(shared, files);
+    done = true;
+    scanner.join();
+    requireInstalled(result, result.directory, files);
+    require(held > 0, "no new file was opened");
+    // A program that keeps the files open for longer than the retries leaves only the directory of this build.
+    require(holdMs > 1000 ? result.directory.parent_path() == shared : result.directory == shared, "unexpected directory for scanned files");
 }
 
 // Runs this program as a pre-launch command and reads its output to the end, as ATLauncher does.
@@ -106,6 +145,8 @@ int wmain(int argc, wchar_t** argv) {
     try {
         fs::create_directories(root);
         testPayloads(root);
+        testScannedPayloads(root, 200);
+        testScannedPayloads(root, 8000);
         testWatcherReleasesPipe(root, self);
         std::cout << "PASS: shared payload directory, loaded DLLs, watcher output handles\n";
     } catch (const std::exception& error) {

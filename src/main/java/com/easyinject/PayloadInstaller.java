@@ -43,13 +43,23 @@ final class PayloadInstaller {
             Path path = result.directory.resolve(file.getKey());
             try {
                 Files.createDirectories(result.directory);
-                if (!matches(path, file.getValue())) ConfigFile.write(path, file.getValue());
+                if (!matches(path, file.getValue())) writeNamedFile(path, file.getValue());
                 result.installed.add(path);
             } catch (IOException e) {
                 result.errors.add("Failed to extract " + file.getKey() + ": " + e);
             }
         }
         return result;
+    }
+
+    // The directory is named after these files, so a program that keeps every new file open, which stops the rename,
+    // does not have to stop the installation too.
+    private static void writeNamedFile(Path path, byte[] data) throws IOException {
+        try {
+            ConfigFile.write(path, data);
+        } catch (IOException e) {
+            Files.write(path, data);
+        }
     }
 
     // All files must end up in one directory: Toolscreen.dll looks for its

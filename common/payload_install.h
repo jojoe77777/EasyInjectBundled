@@ -49,6 +49,19 @@ inline void writeFile(const std::filesystem::path& path, const std::vector<uint8
     ConfigFile::write(path, std::string(data.begin(), data.end()));
 }
 
+// The directory is named after these files, so a program that keeps every new file open, which stops the rename,
+// does not have to stop the installation too.
+inline void writeNamedFile(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
+    try {
+        writeFile(path, data);
+    } catch (const std::exception&) {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        output.close();
+    }
+}
+
 // All files must end up in one directory: Toolscreen.dll looks for its Vulkan
 // layer manifest beside itself.
 inline bool tryInstallAll(const std::filesystem::path& directory, const std::vector<File>& files, std::string& reason) {
@@ -104,7 +117,7 @@ inline Result install(const std::filesystem::path& sharedDirectory, const std::v
     for (const auto& file : files) {
         const auto path = result.directory / file.name;
         try {
-            if (!matches(path, file.data)) writeFile(path, file.data);
+            if (!matches(path, file.data)) writeNamedFile(path, file.data);
             result.installed.push_back(path);
         } catch (const std::exception& error) {
             result.errors.push_back("Failed to extract a bundled file: " + std::string(error.what()));

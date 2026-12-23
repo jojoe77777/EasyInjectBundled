@@ -38,6 +38,61 @@ class PayloadInstallerTest {
         try (java.util.stream.Stream<Path> paths = Files.list(shared)) { assertEquals(2, paths.count()); }
     }
 
+    private static void close(java.io.Closeable file) {
+        try {
+            file.close();
+        } catch (java.io.IOException ignored) {
+        }
+    }
+
+    /** Opens every new file for a moment, as a virus scanner does. FileInputStream does not let others rename it. */
+    @Test @EnabledOnOs(OS.WINDOWS) void waitsForAProgramThatReadsNewFiles() throws Exception {
+        Path shared = installWhileNewFilesAreRead(200);
+        assertEquals(temp.resolve("dlls200"), shared);
+    }
+
+    @Test @EnabledOnOs(OS.WINDOWS) void installsWhileAProgramKeepsNewFilesOpen() throws Exception {
+        Path named = installWhileNewFilesAreRead(8000);
+        assertEquals(temp.resolve("dlls8000"), named.getParent());
+    }
+
+    private Path installWhileNewFilesAreRead(int holdMs) throws Exception {
+        Path shared = Files.createDirectories(temp.resolve("dlls" + holdMs));
+        java.util.concurrent.atomic.AtomicInteger held = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread scanner = new Thread(() -> {
+            Map<Path, java.io.FileInputStream> open = new java.util.HashMap<Path, java.io.FileInputStream>();
+            Map<Path, Long> closeAt = new java.util.HashMap<Path, Long>();
+            java.util.Set<Path> seen = new java.util.HashSet<Path>();
+            while (!done.get()) {
+                try (java.util.stream.Stream<Path> paths = Files.walk(shared)) {
+                    for (Path path : (Iterable<Path>) paths.filter(p -> p.toString().endsWith(".tmp"))::iterator) {
+                        if (!seen.add(path)) continue;
+                        open.put(path, new java.io.FileInputStream(path.toFile()));
+                        closeAt.put(path, System.currentTimeMillis() + holdMs);
+                        held.incrementAndGet();
+                    }
+                } catch (Exception ignored) { // renamed in the meantime
+                }
+                for (Path path : new java.util.ArrayList<Path>(open.keySet())) {
+                    if (System.currentTimeMillis() >= closeAt.get(path)) close(open.remove(path));
+                }
+            }
+            for (java.io.FileInputStream in : open.values()) close(in);
+        });
+        scanner.start();
+        try {
+            Map<String, byte[]> files = payload(new byte[8 << 20]);
+            PayloadInstaller.Result result = PayloadInstaller.install(shared, files);
+            assertInstalled(result, result.directory, files);
+            assertTrue(held.get() > 0);
+            return result.directory;
+        } finally {
+            done.set(true);
+            scanner.join();
+        }
+    }
+
     @Test @EnabledOnOs(OS.WINDOWS) void worksWhileAnotherProcessHasTheDllLoaded() throws Exception {
         byte[] loaded = Files.readAllBytes(Paths.get(System.getenv("SystemRoot"), "System32", "version.dll"));
         byte[] newer = java.util.Arrays.copyOf(loaded, loaded.length + 1);
