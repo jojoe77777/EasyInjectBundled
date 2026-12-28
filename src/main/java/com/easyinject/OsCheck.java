@@ -28,14 +28,14 @@ final class OsCheck {
             panel.setBorder(javax.swing.BorderFactory.createEmptyBorder(6, 2, 2, 2));
             panel.setBackground(new java.awt.Color(43, 43, 43));
 
-            javax.swing.JLabel header = new javax.swing.JLabel(appName + " is Windows-only");
+            javax.swing.JLabel header = new javax.swing.JLabel(appName + " is for Windows and macOS");
             header.setForeground(new java.awt.Color(255, 167, 38));
             header.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 14));
             header.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
 
             javax.swing.JLabel subtext = new javax.swing.JLabel(
                 "<html><body style='color:#ccc; text-align:left;'>"
-                    + appName + " currently only supports Windows."
+                    + appName + " currently only supports Windows and macOS."
                     + "</body></html>");
             subtext.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
 
@@ -61,7 +61,7 @@ final class OsCheck {
             }
         } catch (Exception e) {
             // Best-effort capture only.
-            System.err.println(appName + " is Windows-only. Join the Discord: " + DISCORD_URL);
+            System.err.println(appName + " is for Windows and macOS. Join the Discord: " + DISCORD_URL);
         }
     }
 

@@ -12,6 +12,10 @@ Configure `brand.name`, `brand.version`, and update URLs in `branding.properties
 
 Both architectures are packaged into each installer. At runtime EasyInject extracts only the payload matching the JVM architecture, installs the selected Toolscreen payload as `Toolscreen.dll`, and uses its matching `liblogger_<arch>.dll`. Both Windows x86-64 and ARM64 SQLite JNI libraries remain in the JARs for the same reason.
 
+### macOS
+
+The installer JARs also work on macOS when `custom-macos/Toolscreen-macos.zip` exists at build time. It is the macOS package of Toolscreen (`Toolscreen-<version>-macos.zip`), whose `Toolscreen.app` is the installer there. The JAR unpacks it to a temporary folder and starts it for the folder that the JAR is in. Without the file, the JAR shows an error on macOS.
+
 ## Native installer capabilities
 
 The native compatibility and reduced-heuristics EXEs support the JAR installer's

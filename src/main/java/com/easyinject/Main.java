@@ -184,6 +184,10 @@ public class Main {
     }
 
     public static void main(String[] args) {
+        if (MacInstaller.isMac()) {
+            System.exit(runOnMac(args));
+            return;
+        }
         OsCheck.requireWindowsOrExit(PROJECT_NAME);
         chooseJnaFolder();
 
@@ -206,6 +210,22 @@ public class Main {
             } else {
                 System.exit(showDoubleClickWarning());
             }
+        }
+    }
+
+    private static int runOnMac(String[] args) {
+        String instId = System.getenv("INST_ID");
+        if (hasArgument(args, PRELAUNCH_ARG) || (instId != null && !instId.isEmpty())) {
+            // An instance from Windows still has this command. The game must start.
+            System.out.println("[" + PROJECT_NAME + "] This pre-launch command does nothing on macOS. To install "
+                + PROJECT_NAME + " for this instance, double-click the JAR in its folder.");
+            return 0;
+        }
+        try {
+            return MacInstaller.run(new File(getJarPath()).getParentFile());
+        } catch (Exception e) {
+            showErrorDialog(escapeHtml(e.getMessage() != null ? e.getMessage() : e.toString()));
+            return 1;
         }
     }
 

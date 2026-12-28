@@ -72,6 +72,11 @@
                 <excludes><exclude>Toolscreen.dll</exclude></excludes>
             </resource>
             <resource>
+                <directory>${root.dir}/custom-macos</directory>
+                <targetPath>macos</targetPath>
+                <includes><include>Toolscreen-macos.zip</include></includes>
+            </resource>
+            <resource>
                 <directory>${root.dir}/src/main/resources</directory>
             </resource>
         </resources>
