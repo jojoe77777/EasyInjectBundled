@@ -25,7 +25,6 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
-#include <commctrl.h>
 #include <winternl.h>     // PROCESS_BASIC_INFORMATION
 #include <bcrypt.h>
 
@@ -58,6 +57,9 @@
 #include "../../common/watcher_process.h"
 #include "../../common/process_tree.h"
 #include "../../common/update_install.h"
+#include "../../common/defender_dialog.h"
+#include "../../common/installer_texts.h"
+#include "../../common/installer_window.h"
 
 namespace fs = std::filesystem;
 
@@ -229,861 +231,9 @@ static bool iequalsW(const std::wstring& a, const std::wstring& b) {
     return toLowerW(a) == toLowerW(b);
 }
 
-static std::wstring normalizeCrLf(const std::wstring& s) {
-    if (s.empty()) return {};
-    std::wstring out;
-    out.reserve(s.size() + 16);
-    for (size_t i = 0; i < s.size(); ++i) {
-        wchar_t c = s[i];
-        if (c == L'\r') {
-            out.push_back(L'\r');
-            if (i + 1 < s.size() && s[i + 1] == L'\n') {
-                out.push_back(L'\n');
-                ++i;
-            } else {
-                out.push_back(L'\n');
-            }
-        } else if (c == L'\n') {
-            out.push_back(L'\r');
-            out.push_back(L'\n');
-        } else {
-            out.push_back(c);
-        }
-    }
-    return out;
+static InstallerTexts::Brand brand() {
+    return {toWide(g_projectName), toWide(g_version)};
 }
-
-static void enableHighDpiAwareness() {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32) {
-        using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(HANDLE);
-        auto setContext = reinterpret_cast<SetProcessDpiAwarenessContextFn>(
-            GetProcAddress(user32, "SetProcessDpiAwarenessContext")
-        );
-        if (setContext) {
-            const HANDLE perMonitorV2 = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4));
-            const HANDLE perMonitor = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-3));
-            const HANDLE systemAware = reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-2));
-            if (setContext(perMonitorV2) || setContext(perMonitor) || setContext(systemAware)) {
-                return;
-            }
-        }
-    }
-
-    HMODULE shcore = LoadLibraryW(L"shcore.dll");
-    if (shcore) {
-        using SetProcessDpiAwarenessFn = HRESULT(WINAPI*)(int);
-        auto setAwareness = reinterpret_cast<SetProcessDpiAwarenessFn>(
-            GetProcAddress(shcore, "SetProcessDpiAwareness")
-        );
-        if (setAwareness) {
-            const int PROCESS_PER_MONITOR_DPI_AWARE = 2;
-            const int PROCESS_SYSTEM_DPI_AWARE = 1;
-            if (SUCCEEDED(setAwareness(PROCESS_PER_MONITOR_DPI_AWARE)) ||
-                SUCCEEDED(setAwareness(PROCESS_SYSTEM_DPI_AWARE))) {
-                FreeLibrary(shcore);
-                return;
-            }
-        }
-        FreeLibrary(shcore);
-    }
-
-    SetProcessDPIAware();
-}
-
-static std::string escapeHtml(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-            case '&': out += "&amp;"; break;
-            case '<': out += "&lt;";  break;
-            case '>': out += "&gt;";  break;
-            case '"': out += "&quot;"; break;
-            case '\'': out += "&#39;"; break;
-            default: out += c;
-        }
-    }
-    return out;
-}
-
-// ============================================================================
-// Custom dark popup UI
-// ============================================================================
-namespace Ui {
-
-enum class DialogTone {
-    Info,
-    Warning,
-    Error,
-    Question,
-    Success,
-};
-
-struct DialogButton {
-    int id;
-    std::wstring label;
-    bool isDefault = false;
-};
-
-struct DialogOptions {
-    std::wstring title;
-    std::wstring heading;
-    std::wstring message;
-    DialogTone tone = DialogTone::Info;
-    std::vector<DialogButton> buttons;
-    int cancelResult = IDCANCEL;
-    bool topMost = false;
-    int width = 700;
-};
-
-static const wchar_t* DARK_DIALOG_CLASS = L"EasyInject.DarkDialog";
-
-struct DarkDialogState {
-    DialogOptions options;
-    int result = IDCANCEL;
-    int defaultButtonId = IDOK;
-
-    HWND hwndTitle = nullptr;
-    std::vector<HWND> buttonHwnds;
-    HWND lastFocus = nullptr;
-    RECT bodyRect{};
-
-    HFONT titleFont = nullptr;
-    HFONT bodyFont = nullptr;
-    HFONT buttonFont = nullptr;
-
-    HBRUSH bgBrush = nullptr;
-    HBRUSH bodyBrush = nullptr;
-};
-
-static constexpr COLORREF COLOR_BG = RGB(43, 43, 43);
-static constexpr COLORREF COLOR_TEXT = RGB(224, 224, 224);
-static constexpr COLORREF COLOR_MUTED_TEXT = RGB(199, 206, 214);
-static constexpr COLORREF COLOR_BODY_BG = RGB(39, 39, 39);
-static constexpr COLORREF COLOR_BODY_BORDER = RGB(52, 52, 52);
-static constexpr COLORREF COLOR_BUTTON_BG = RGB(60, 60, 60);
-static constexpr COLORREF COLOR_BUTTON_BG_HOT = RGB(69, 69, 69);
-static constexpr COLORREF COLOR_BUTTON_BG_ACTIVE = RGB(74, 74, 74);
-static constexpr COLORREF COLOR_BUTTON_BORDER = RGB(90, 90, 90);
-static constexpr int BASE_PAD = 16;
-static constexpr int BASE_TITLE_HEIGHT = 24;
-static constexpr int BASE_TITLE_SPACING = 8;
-static constexpr int BASE_BODY_MIN_HEIGHT = 110;
-static constexpr int BASE_BUTTON_TOP_GAP = 12;
-static constexpr int BASE_BUTTON_HEIGHT = 34;
-static constexpr int BASE_BUTTON_GAP = 10;
-
-static COLORREF accentForTone(DialogTone tone) {
-    switch (tone) {
-        case DialogTone::Warning: return RGB(255, 179, 0);
-        case DialogTone::Error: return RGB(239, 83, 80);
-        case DialogTone::Question: return RGB(129, 212, 250);
-        case DialogTone::Success: return RGB(102, 187, 106);
-        case DialogTone::Info:
-        default: return RGB(129, 212, 250);
-    }
-}
-
-static std::wstring defaultHeadingForTone(DialogTone tone) {
-    switch (tone) {
-        case DialogTone::Warning: return L"Warning";
-        case DialogTone::Error: return L"Error";
-        case DialogTone::Question: return L"Action Required";
-        case DialogTone::Success: return L"Success";
-        case DialogTone::Info:
-        default: return L"Information";
-    }
-}
-
-static HFONT createUiFont(int pointSize, int weight = FW_NORMAL) {
-    HDC hdc = GetDC(nullptr);
-    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    int height = -MulDiv(pointSize, dpi, 72);
-    return CreateFontW(height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-}
-
-static UINT queryWindowDpi(HWND hwnd) {
-    if (!hwnd) return 96;
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32) {
-        using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-        auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
-        if (fn) {
-            UINT dpi = fn(hwnd);
-            if (dpi != 0) return dpi;
-        }
-    }
-    HDC hdc = GetDC(hwnd);
-    UINT dpi = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY)) : 96;
-    if (hdc) ReleaseDC(hwnd, hdc);
-    return dpi == 0 ? 96 : dpi;
-}
-
-static UINT querySystemDpi() {
-    HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    if (user32) {
-        using GetDpiForSystemFn = UINT(WINAPI*)();
-        auto fn = reinterpret_cast<GetDpiForSystemFn>(GetProcAddress(user32, "GetDpiForSystem"));
-        if (fn) {
-            UINT dpi = fn();
-            if (dpi != 0) return dpi;
-        }
-    }
-    HDC hdc = GetDC(nullptr);
-    UINT dpi = hdc ? static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY)) : 96;
-    if (hdc) ReleaseDC(nullptr, hdc);
-    return dpi == 0 ? 96 : dpi;
-}
-
-static int scaleByDpi(int value96, UINT dpi) {
-    return MulDiv(value96, static_cast<int>(dpi), 96);
-}
-
-static void applyDarkTitleBar(HWND hwnd) {
-    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
-    if (!hDwm) return;
-
-    using DwmSetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-    auto fn = reinterpret_cast<DwmSetWindowAttributeFn>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
-    if (fn) {
-        constexpr DWORD DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19;
-        constexpr DWORD DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-
-        BOOL enabled = TRUE;
-        fn(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &enabled, sizeof(enabled));
-        fn(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &enabled, sizeof(enabled));
-    }
-    FreeLibrary(hDwm);
-}
-
-static bool ensureDialogClassRegistered() {
-    static std::atomic<bool> registered{false};
-    if (registered.load()) return true;
-
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-        auto* state = reinterpret_cast<DarkDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-        auto layout = [&](DarkDialogState* s) {
-            if (!s) return;
-            RECT rc{};
-            GetClientRect(hwnd, &rc);
-
-            UINT dpi = queryWindowDpi(hwnd);
-
-            const int pad = scaleByDpi(BASE_PAD, dpi);
-            const int titleSpacing = scaleByDpi(BASE_TITLE_SPACING, dpi);
-            const int buttonTopGap = scaleByDpi(BASE_BUTTON_TOP_GAP, dpi);
-            const int buttonHeight = scaleByDpi(BASE_BUTTON_HEIGHT, dpi);
-            const int buttonGap = scaleByDpi(BASE_BUTTON_GAP, dpi);
-            const int bodyInset = scaleByDpi(2, dpi);
-
-            int titleHeight = scaleByDpi(BASE_TITLE_HEIGHT, dpi);
-            if (s->hwndTitle && s->titleFont) {
-                HDC hdc = GetDC(hwnd);
-                if (hdc) {
-                    HFONT old = (HFONT)SelectObject(hdc, s->titleFont);
-                    TEXTMETRICW tm{};
-                    if (GetTextMetricsW(hdc, &tm)) {
-                        titleHeight = std::max(titleHeight, static_cast<int>(tm.tmHeight) + scaleByDpi(6, dpi));
-                    }
-                    SelectObject(hdc, old);
-                    ReleaseDC(hwnd, hdc);
-                }
-            }
-
-            int buttonsTop = rc.bottom - pad - buttonHeight;
-            int bodyTop = pad + titleHeight + titleSpacing;
-            int bodyHeight = std::max(scaleByDpi(BASE_BODY_MIN_HEIGHT, dpi), buttonsTop - buttonTopGap - bodyTop);
-
-            if (s->hwndTitle) MoveWindow(s->hwndTitle, pad, pad, rc.right - pad * 2, titleHeight, TRUE);
-            int bodyX = pad + bodyInset;
-            int bodyW = std::max(scaleByDpi(220, dpi), static_cast<int>(rc.right - bodyX * 2));
-            s->bodyRect.left = bodyX;
-            s->bodyRect.top = bodyTop;
-            s->bodyRect.right = bodyX + bodyW;
-            s->bodyRect.bottom = bodyTop + bodyHeight;
-
-            if (!s->buttonHwnds.empty()) {
-                HDC hdc = GetDC(hwnd);
-                HFONT old = nullptr;
-                if (hdc && s->buttonFont) old = (HFONT)SelectObject(hdc, s->buttonFont);
-
-                std::vector<int> widths;
-                widths.reserve(s->buttonHwnds.size());
-                int totalWidth = 0;
-
-                for (HWND button : s->buttonHwnds) {
-                    wchar_t text[256]{};
-                    GetWindowTextW(button, text, 255);
-                    SIZE size{};
-                    if (hdc) GetTextExtentPoint32W(hdc, text, (int)wcslen(text), &size);
-                    int width = std::max(scaleByDpi(120, dpi), (int)size.cx + scaleByDpi(36, dpi));
-                    widths.push_back(width);
-                    totalWidth += width;
-                }
-
-                if (hdc) {
-                    if (old) SelectObject(hdc, old);
-                    ReleaseDC(hwnd, hdc);
-                }
-
-                totalWidth += (int)(s->buttonHwnds.size() - 1) * buttonGap;
-                int x = rc.right - pad - totalWidth;
-                int buttonRadius = scaleByDpi(10, dpi);
-
-                for (size_t i = 0; i < s->buttonHwnds.size(); i++) {
-                    MoveWindow(s->buttonHwnds[i], x, buttonsTop, widths[i], buttonHeight, TRUE);
-
-                    HRGN rgn = CreateRoundRectRgn(0, 0, widths[i], buttonHeight, buttonRadius * 2, buttonRadius * 2);
-                    SetWindowRgn(s->buttonHwnds[i], rgn, TRUE);
-
-                    x += widths[i] + buttonGap;
-                }
-            }
-
-            InvalidateRect(hwnd, nullptr, FALSE);
-        };
-
-        auto buttonExists = [&](DarkDialogState* s, int id) -> bool {
-            if (!s) return false;
-            for (HWND button : s->buttonHwnds) {
-                if ((int)GetDlgCtrlID(button) == id) return true;
-            }
-            return false;
-        };
-
-        switch (msg) {
-            case WM_NCCREATE: {
-                auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
-                auto* st = reinterpret_cast<DarkDialogState*>(cs->lpCreateParams);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-                return TRUE;
-            }
-
-            case WM_CREATE: {
-                if (!state) return -1;
-
-                state->titleFont = createUiFont(15, FW_SEMIBOLD);
-                state->bodyFont = createUiFont(11, FW_NORMAL);
-                state->buttonFont = createUiFont(11, FW_NORMAL);
-
-                state->bgBrush = CreateSolidBrush(COLOR_BG);
-                state->bodyBrush = CreateSolidBrush(COLOR_BODY_BG);
-
-                std::wstring heading = state->options.heading.empty()
-                    ? defaultHeadingForTone(state->options.tone)
-                    : state->options.heading;
-
-                state->hwndTitle = CreateWindowExW(
-                    0, L"STATIC", heading.c_str(),
-                    WS_CHILD | WS_VISIBLE | SS_LEFT,
-                    0, 0, 0, 0,
-                    hwnd, (HMENU)1001, GetModuleHandleW(nullptr), nullptr
-                );
-
-                if (state->hwndTitle && state->titleFont) {
-                    SendMessageW(state->hwndTitle, WM_SETFONT, (WPARAM)state->titleFont, TRUE);
-                }
-
-                if (state->hwndTitle) {
-                    SetWindowPos(state->hwndTitle, HWND_TOP, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-
-                for (auto& button : state->options.buttons) {
-                    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
-
-                    HWND hwndButton = CreateWindowExW(
-                        0, L"BUTTON", button.label.c_str(), style,
-                        0, 0, 0, 0,
-                        hwnd, (HMENU)(INT_PTR)button.id, GetModuleHandleW(nullptr), nullptr
-                    );
-
-                    if (hwndButton && state->buttonFont) {
-                        SendMessageW(hwndButton, WM_SETFONT, (WPARAM)state->buttonFont, TRUE);
-                    }
-                    if (hwndButton) state->buttonHwnds.push_back(hwndButton);
-                    if (button.isDefault) state->defaultButtonId = button.id;
-                }
-
-                if (!buttonExists(state, state->defaultButtonId) && !state->buttonHwnds.empty()) {
-                    state->defaultButtonId = (int)GetDlgCtrlID(state->buttonHwnds[0]);
-                }
-
-                applyDarkTitleBar(hwnd);
-                layout(state);
-                return 0;
-            }
-
-            case WM_PAINT: {
-                PAINTSTRUCT ps{};
-                HDC hdc = BeginPaint(hwnd, &ps);
-                if (!hdc) return 0;
-
-                RECT client{};
-                GetClientRect(hwnd, &client);
-                FillRect(hdc, &client, state && state->bgBrush ? state->bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
-
-                if (state) {
-                    UINT dpi = queryWindowDpi(hwnd);
-                    int bodyRadius = scaleByDpi(10, dpi);
-                    int bodyInnerPadX = scaleByDpi(10, dpi);
-                    int bodyInnerPadY = scaleByDpi(8, dpi);
-
-                    HBRUSH panelBrush = state->bodyBrush ? state->bodyBrush : CreateSolidBrush(COLOR_BODY_BG);
-                    HPEN panelPen = CreatePen(PS_SOLID, 1, COLOR_BODY_BORDER);
-                    HGDIOBJ oldBrush = SelectObject(hdc, panelBrush);
-                    HGDIOBJ oldPen = SelectObject(hdc, panelPen);
-
-                    RoundRect(hdc,
-                              state->bodyRect.left,
-                              state->bodyRect.top,
-                              state->bodyRect.right,
-                              state->bodyRect.bottom,
-                              bodyRadius,
-                              bodyRadius);
-
-                    SelectObject(hdc, oldBrush);
-                    SelectObject(hdc, oldPen);
-                    DeleteObject(panelPen);
-
-                    RECT textRect = state->bodyRect;
-                    InflateRect(&textRect, -bodyInnerPadX, -bodyInnerPadY);
-
-                    HFONT oldFont = nullptr;
-                    if (state->bodyFont) {
-                        oldFont = (HFONT)SelectObject(hdc, state->bodyFont);
-                    }
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLOR_MUTED_TEXT);
-                    DrawTextW(hdc,
-                              state->options.message.c_str(),
-                              -1,
-                              &textRect,
-                              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_EXPANDTABS);
-
-                    if (oldFont) SelectObject(hdc, oldFont);
-
-                    if (!state->bodyBrush) {
-                        DeleteObject(panelBrush);
-                    }
-                }
-
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-
-            case WM_SHOWWINDOW: {
-                if (wParam && state) {
-                    for (HWND button : state->buttonHwnds) {
-                        if ((int)GetDlgCtrlID(button) == state->defaultButtonId) {
-                            SetFocus(button);
-                            break;
-                        }
-                    }
-                }
-                break;
-            }
-
-            // Windows moves the focus to the dialog itself when the user returns to it from another window.
-            case WM_ACTIVATE:
-                if (state && LOWORD(wParam) == WA_INACTIVE) state->lastFocus = GetFocus();
-                break;
-
-            case WM_SETFOCUS:
-                if (state && IsChild(hwnd, state->lastFocus)) SetFocus(state->lastFocus);
-                return 0;
-
-            case WM_SIZE:
-                layout(state);
-                return 0;
-
-            case WM_COMMAND: {
-                if (HIWORD(wParam) == BN_CLICKED && state) {
-                    int id = LOWORD(wParam);
-                    if (buttonExists(state, id)) {
-                        state->result = id;
-                        DestroyWindow(hwnd);
-                        return 0;
-                    }
-                }
-                break;
-            }
-
-            case WM_CLOSE:
-                if (state) state->result = state->options.cancelResult;
-                DestroyWindow(hwnd);
-                return 0;
-
-            case WM_ERASEBKGND: {
-                RECT rc{};
-                GetClientRect(hwnd, &rc);
-                FillRect((HDC)wParam, &rc, state && state->bgBrush ? state->bgBrush : (HBRUSH)(COLOR_WINDOW + 1));
-                return 1;
-            }
-
-            case WM_CTLCOLORSTATIC: {
-                HDC hdc = (HDC)wParam;
-                HWND ctl = (HWND)lParam;
-                SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLOR_BG);
-                COLORREF accent = state ? accentForTone(state->options.tone) : COLOR_TEXT;
-                SetTextColor(hdc, (state && ctl == state->hwndTitle) ? accent : COLOR_TEXT);
-                return (LRESULT)(state && state->bgBrush ? state->bgBrush : GetStockObject(DC_BRUSH));
-            }
-
-            case WM_CTLCOLOREDIT: {
-                HDC hdc = (HDC)wParam;
-                SetBkMode(hdc, OPAQUE);
-                SetBkColor(hdc, COLOR_BODY_BG);
-                SetTextColor(hdc, COLOR_MUTED_TEXT);
-                return (LRESULT)(state && state->bodyBrush ? state->bodyBrush : GetStockObject(WHITE_BRUSH));
-            }
-
-            case WM_DRAWITEM: {
-                auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
-                if (!dis || dis->CtlType != ODT_BUTTON) break;
-
-                bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-                bool pressed = (dis->itemState & ODS_SELECTED) != 0;
-                bool hot = (dis->itemState & ODS_HOTLIGHT) != 0;
-                bool isDefault = state && ((int)GetDlgCtrlID(dis->hwndItem) == state->defaultButtonId);
-                UINT dpi = queryWindowDpi(hwnd);
-                int radius = scaleByDpi(10, dpi);
-
-                COLORREF borderColor = isDefault
-                    ? accentForTone(state ? state->options.tone : DialogTone::Info)
-                    : COLOR_BUTTON_BORDER;
-
-                COLORREF bg = pressed ? COLOR_BUTTON_BG_ACTIVE : (hot ? COLOR_BUTTON_BG_HOT : COLOR_BUTTON_BG);
-                RECT rcItem = dis->rcItem;
-                int width = rcItem.right - rcItem.left;
-                int height = rcItem.bottom - rcItem.top;
-
-                HDC memDc = CreateCompatibleDC(dis->hDC);
-                HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, width, height);
-                HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
-
-                HBRUSH parentBg = CreateSolidBrush(COLOR_BG);
-                RECT memRect{0, 0, width, height};
-                FillRect(memDc, &memRect, parentBg);
-                DeleteObject(parentBg);
-
-                HBRUSH bgBrush = CreateSolidBrush(bg);
-                HPEN borderPen = CreatePen(PS_SOLID, 1, borderColor);
-                HGDIOBJ oldBrush = SelectObject(memDc, bgBrush);
-                HGDIOBJ oldPen = SelectObject(memDc, borderPen);
-                RoundRect(memDc, 0, 0, width, height, radius, radius);
-                SelectObject(memDc, oldBrush);
-                SelectObject(memDc, oldPen);
-                DeleteObject(bgBrush);
-                DeleteObject(borderPen);
-
-                if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
-                    const int inset = scaleByDpi(3, dpi);
-                    HPEN focusPen = CreatePen(PS_SOLID, 1, COLOR_TEXT);
-                    oldPen = SelectObject(memDc, focusPen);
-                    oldBrush = SelectObject(memDc, GetStockObject(NULL_BRUSH));
-                    RoundRect(memDc, inset, inset, width - inset, height - inset, radius, radius);
-                    SelectObject(memDc, oldBrush);
-                    SelectObject(memDc, oldPen);
-                    DeleteObject(focusPen);
-                }
-
-                wchar_t text[256]{};
-                GetWindowTextW(dis->hwndItem, text, 255);
-                HFONT oldFont = nullptr;
-                if (state && state->buttonFont) {
-                    oldFont = (HFONT)SelectObject(memDc, state->buttonFont);
-                }
-                SetBkMode(memDc, TRANSPARENT);
-                SetTextColor(memDc, disabled ? RGB(140, 140, 140) : COLOR_TEXT);
-
-                RECT textRc{0, 0, width, height};
-                DrawTextW(memDc, text, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                if (oldFont) SelectObject(memDc, oldFont);
-
-                BitBlt(dis->hDC,
-                       rcItem.left,
-                       rcItem.top,
-                       width,
-                       height,
-                       memDc,
-                       0,
-                       0,
-                       SRCCOPY);
-
-                SelectObject(memDc, oldBmp);
-                DeleteObject(memBmp);
-                DeleteDC(memDc);
-                return TRUE;
-            }
-
-            case WM_NCDESTROY: {
-                // A sent button/close message can destroy the dialog while GetMessage
-                // is dispatching sent messages internally. Wake its queue so the modal
-                // loop can recheck IsWindow, without posting WM_QUIT for later dialogs.
-                PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
-                if (state) {
-                    if (state->titleFont) DeleteObject(state->titleFont);
-                    if (state->bodyFont) DeleteObject(state->bodyFont);
-                    if (state->buttonFont) DeleteObject(state->buttonFont);
-                    if (state->bgBrush) DeleteObject(state->bgBrush);
-                    if (state->bodyBrush) DeleteObject(state->bodyBrush);
-                }
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                break;
-            }
-        }
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    };
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = nullptr;
-    wc.lpszClassName = DARK_DIALOG_CLASS;
-
-    if (!RegisterClassExW(&wc)) {
-        DWORD err = GetLastError();
-        if (err != ERROR_CLASS_ALREADY_EXISTS) {
-            return false;
-        }
-    }
-
-    registered.store(true);
-    return true;
-}
-
-static int estimateClientHeight(const std::wstring& message, int width96) {
-    UINT dpi = querySystemDpi();
-
-    int widthPx = scaleByDpi(width96, dpi);
-    int pad = scaleByDpi(BASE_PAD, dpi);
-    int bodyInset = scaleByDpi(4, dpi);
-    int textWidthPx = std::max(scaleByDpi(280, dpi), widthPx - (pad + bodyInset) * 2);
-
-    int measuredTextHeight = scaleByDpi(120, dpi);
-    HDC hdc = GetDC(nullptr);
-    HFONT font = createUiFont(12, FW_NORMAL);
-    if (hdc && font) {
-        HFONT old = (HFONT)SelectObject(hdc, font);
-        RECT rc{0, 0, textWidthPx, 0};
-        DrawTextW(hdc,
-              message.c_str(),
-              -1,
-              &rc,
-              DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX | DT_EXPANDTABS);
-        measuredTextHeight = std::max(scaleByDpi(72, dpi), static_cast<int>(rc.bottom - rc.top));
-        SelectObject(hdc, old);
-    }
-    if (font) DeleteObject(font);
-    if (hdc) ReleaseDC(nullptr, hdc);
-
-    int bodyHeight = std::clamp(measuredTextHeight + scaleByDpi(12, dpi),
-                                scaleByDpi(130, dpi),
-                                scaleByDpi(430, dpi));
-
-    return scaleByDpi(BASE_PAD + BASE_TITLE_HEIGHT + BASE_TITLE_SPACING, dpi)
-        + bodyHeight
-        + scaleByDpi(BASE_BUTTON_TOP_GAP + BASE_BUTTON_HEIGHT + BASE_PAD, dpi);
-}
-
-static std::wstring removeDuplicateHeading(const std::wstring& heading, const std::wstring& message) {
-    std::wstring normalizedHeading = trimW(heading);
-    if (normalizedHeading.empty() || message.empty()) return message;
-
-    size_t lineEnd = message.find_first_of(L"\r\n");
-    std::wstring firstLine = trimW(lineEnd == std::wstring::npos ? message : message.substr(0, lineEnd));
-    if (!iequalsW(firstLine, normalizedHeading)) return message;
-
-    if (lineEnd == std::wstring::npos) return L"";
-
-    size_t pos = lineEnd;
-    if (pos < message.size() && message[pos] == L'\r') ++pos;
-    if (pos < message.size() && message[pos] == L'\n') ++pos;
-
-    while (pos < message.size()) {
-        size_t nextEnd = message.find_first_of(L"\r\n", pos);
-        std::wstring line = trimW(nextEnd == std::wstring::npos ? message.substr(pos)
-                                                                 : message.substr(pos, nextEnd - pos));
-        if (!line.empty()) break;
-        if (nextEnd == std::wstring::npos) return L"";
-        pos = nextEnd;
-        if (pos < message.size() && message[pos] == L'\r') ++pos;
-        if (pos < message.size() && message[pos] == L'\n') ++pos;
-    }
-
-    return message.substr(pos);
-}
-
-static DWORD fallbackIconFlag(DialogTone tone) {
-    switch (tone) {
-        case DialogTone::Warning: return MB_ICONWARNING;
-        case DialogTone::Error: return MB_ICONERROR;
-        case DialogTone::Question: return MB_ICONQUESTION;
-        case DialogTone::Success:
-        case DialogTone::Info:
-        default: return MB_ICONINFORMATION;
-    }
-}
-
-static int fallbackMessageBox(const DialogOptions& options) {
-    DWORD flags = fallbackIconFlag(options.tone);
-    if (options.topMost) flags |= MB_TOPMOST;
-
-    if (options.buttons.size() == 2) {
-        int a = options.buttons[0].id;
-        int b = options.buttons[1].id;
-        if ((a == IDYES && b == IDNO) || (a == IDNO && b == IDYES)) flags |= MB_YESNO;
-        else if ((a == IDOK && b == IDCANCEL) || (a == IDCANCEL && b == IDOK)) flags |= MB_OKCANCEL;
-        else if ((a == IDRETRY && b == IDCANCEL) || (a == IDCANCEL && b == IDRETRY)) flags |= MB_RETRYCANCEL;
-        else flags |= MB_OK;
-    } else if (options.buttons.size() == 3) {
-        bool hasYes = false, hasNo = false, hasCancel = false;
-        for (const auto& b : options.buttons) {
-            hasYes |= b.id == IDYES;
-            hasNo |= b.id == IDNO;
-            hasCancel |= b.id == IDCANCEL;
-        }
-        flags |= (hasYes && hasNo && hasCancel) ? MB_YESNOCANCEL : MB_OK;
-    } else {
-        flags |= MB_OK;
-    }
-
-    return MessageBoxW(nullptr, options.message.c_str(), options.title.c_str(), flags);
-}
-
-static int showDialog(const DialogOptions& inOptions) {
-    DialogOptions options = inOptions;
-
-    if (options.heading.empty()) {
-        options.heading = defaultHeadingForTone(options.tone);
-    }
-    if (options.title.empty()) {
-        options.title = options.heading;
-    }
-
-    options.message = removeDuplicateHeading(options.heading, options.message);
-    options.message = normalizeCrLf(options.message);
-    if (options.buttons.empty()) {
-        options.buttons.push_back({IDOK, L"OK", true});
-        options.cancelResult = IDOK;
-    }
-
-    bool hasDefault = false;
-    for (const auto& b : options.buttons) {
-        if (b.isDefault) {
-            hasDefault = true;
-            break;
-        }
-    }
-    if (!hasDefault && !options.buttons.empty()) {
-        options.buttons[0].isDefault = true;
-    }
-
-    if (!ensureDialogClassRegistered()) {
-        return fallbackMessageBox(options);
-    }
-
-    UINT dpi = querySystemDpi();
-    int width96 = std::clamp(options.width <= 0 ? 700 : options.width, 520, 1040);
-    int width = std::clamp(scaleByDpi(width96, dpi), scaleByDpi(520, dpi), scaleByDpi(1400, dpi));
-    int clientHeight = estimateClientHeight(options.message, width96);
-
-    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
-    DWORD exStyle = WS_EX_DLGMODALFRAME | (options.topMost ? WS_EX_TOPMOST : 0);
-
-    RECT wr{0, 0, width, clientHeight};
-    AdjustWindowRectEx(&wr, style, FALSE, exStyle);
-    int winW = wr.right - wr.left;
-    int winH = wr.bottom - wr.top;
-
-    int screenW = GetSystemMetrics(SM_CXSCREEN);
-    int screenH = GetSystemMetrics(SM_CYSCREEN);
-    int x = std::max(0, (screenW - winW) / 2);
-    int y = std::max(0, (screenH - winH) / 2);
-
-    DarkDialogState state;
-    state.options = std::move(options);
-    state.result = state.options.cancelResult;
-
-    HWND hwnd = CreateWindowExW(
-        exStyle,
-        DARK_DIALOG_CLASS,
-        state.options.title.c_str(),
-        style,
-        x, y, winW, winH,
-        nullptr,
-        nullptr,
-        GetModuleHandleW(nullptr),
-        &state
-    );
-
-    if (!hwnd) {
-        return fallbackMessageBox(state.options);
-    }
-
-    SetWindowTextW(hwnd, state.options.title.c_str());
-    // Focus is outlined once the user moves it with the keyboard.
-    SendMessageW(hwnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
-
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
-
-    MSG msg{};
-    while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
-            (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd))) {
-            if (msg.wParam == VK_ESCAPE) {
-                state.result = state.options.cancelResult;
-                DestroyWindow(hwnd);
-                continue;
-            }
-            if (msg.wParam == VK_RETURN) {
-                const HWND focus = GetFocus();
-                const auto& buttons = state.buttonHwnds;
-                const bool onButton = std::find(buttons.begin(), buttons.end(), focus) != buttons.end();
-                const int id = onButton ? GetDlgCtrlID(focus) : state.defaultButtonId;
-                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), 0);
-                continue;
-            }
-        }
-
-        if (!IsDialogMessageW(hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
-
-    return state.result;
-}
-
-static int showDialog(const std::wstring& title,
-                      const std::wstring& message,
-                      DialogTone tone,
-                      std::vector<DialogButton> buttons,
-                      int cancelResult,
-                      bool topMost = false,
-                      const std::wstring& heading = L"",
-                      int width = 700) {
-    DialogOptions options;
-    options.title = title;
-    options.heading = heading;
-    options.message = message;
-    options.tone = tone;
-    options.buttons = std::move(buttons);
-    options.cancelResult = cancelResult;
-    options.topMost = topMost;
-    options.width = width;
-    return showDialog(options);
-}
-
-} // namespace Ui
 
 // ============================================================================
 // Path utilities
@@ -2692,26 +1842,8 @@ static bool maybeUpdate() {
 
     logMsg("[Updater] Update available!");
 
-    // Confirm with user
-    std::wstring msg = toWide("A newer version of " + g_projectName + " is available.\n\n"
-        "Current: v" + (localVer.empty() ? g_version : localVer) + "\n"
-        "Latest: v" + remoteVer + "\n\n"
-        "Do you want to update now?\n"
-        "(The game launch will be stopped so the update can be applied. You'll need to start the instance again.)");
-    int choice = Ui::showDialog(
-        toWide(g_projectName + " — Update"),
-        msg,
-        Ui::DialogTone::Question,
-        {
-            {IDYES, L"Update now", true},
-            {IDNO, L"Not now"}
-        },
-        IDNO,
-        true,
-        L"Update Available",
-        700
-    );
-    if (choice != IDYES) {
+    const std::wstring newVersion = toWide(remoteVer);
+    if (InstallerWindow::show(InstallerTexts::updateAvailable(brand(), newVersion, toWide(g_releasesUrl))) != InstallerTexts::Update) {
         logMsg("[Updater] User declined update");
         return false;
     }
@@ -2726,16 +1858,7 @@ static bool maybeUpdate() {
     Asset asset = chooseAsset(assets, canonicalAssetName, g_assetNameRegex, stableExeName);
     if (asset.downloadUrl.empty()) {
         logMsg("[Updater] No matching .exe asset found");
-        Ui::showDialog(
-            toWide(g_projectName + " Updater"),
-            L"Update found, but no downloadable .exe asset was found in the release.",
-            Ui::DialogTone::Warning,
-            {{IDOK, L"OK", true}},
-            IDOK,
-            true,
-            L"No Downloadable Asset",
-            680
-        );
+        InstallerWindow::show(InstallerTexts::updateFailed(brand(), L"The release has no .exe file to download."));
         return false;
     }
 
@@ -2752,24 +1875,18 @@ static bool maybeUpdate() {
     }
     fs::path downloadedExe = updateDir / ("update-" + remoteVer + ".exe");
 
-    bool ok = Http::downloadToFile(toWide(asset.downloadUrl), downloadedExe,
-        [](size_t bytesRead, size_t total) {
-            // Progress logging
-        });
+    bool ok = false;
+    InstallerWindow::showWhile(InstallerTexts::downloadingUpdate(brand(), newVersion), [&](const InstallerWindow::Report& report) {
+        const uint64_t size = asset.size > 0 ? static_cast<uint64_t>(asset.size) : 0;
+        report(0, size);
+        ok = Http::downloadToFile(toWide(asset.downloadUrl), downloadedExe,
+            [&](size_t bytesRead, size_t total) { report(bytesRead, total ? total : size); });
+    });
 
     if (!ok || !fs::exists(downloadedExe) || fs::file_size(downloadedExe) == 0
             || (asset.size > 0 && fs::file_size(downloadedExe) != static_cast<uintmax_t>(asset.size))) {
         logMsg("[Updater] Download failed");
-        Ui::showDialog(
-            toWide(g_projectName + " Updater"),
-            L"Update download failed.",
-            Ui::DialogTone::Error,
-            {{IDOK, L"OK", true}},
-            IDOK,
-            true,
-            L"Download Failed",
-            640
-        );
+        InstallerWindow::show(InstallerTexts::updateFailed(brand(), L"The download failed."));
         return false;
     }
 
@@ -2786,17 +1903,7 @@ static bool maybeUpdate() {
     fs::remove(downloadedExe, ignored);
     if (!installError.empty()) {
         logMsg("[Updater] Could not replace " + targetExe.u8string() + ": " + installError);
-        Ui::showDialog(
-            toWide(g_projectName + " Updater"),
-            toWide("The update could not be installed.\n\n" + installError + "\n\n"
-                   "The game will start with the current version."),
-            Ui::DialogTone::Error,
-            {{IDOK, L"OK", true}},
-            IDOK,
-            true,
-            L"Update Failed",
-            640
-        );
+        InstallerWindow::show(InstallerTexts::updateFailed(brand(), InstallerTexts::decode(installError + ".")));
         return false;
     }
     logMsg("[Updater] Replaced: " + targetExe.u8string());
@@ -2877,7 +1984,8 @@ namespace InstanceConfig {
 
 struct InstallResult {
     bool success;
-    std::string error;
+    InstallerTexts::Failure failure = {};
+    bool cancelled = false; // By the user, who does not need another window about it.
 };
 
 /**
@@ -2894,22 +2002,23 @@ static std::string buildPreLaunchCommand(const std::string& exeRelativePath, boo
 }
 
 
-static bool ensureAtLauncherClosed() {
+static std::vector<std::wstring> atLauncherImageNames = {L"ATLauncher.exe"};
+
+static bool ensureAtLauncherClosed(bool isUninstalling) {
     for (;;) {
-        bool running = !ProcessUtils::findProcessesByImageNames({L"ATLauncher.exe"}).empty();
+        bool running = !ProcessUtils::findProcessesByImageNames(atLauncherImageNames).empty();
         for (const auto& process : ProcessUtils::findProcessesByImageNames({L"java.exe", L"javaw.exe"})) {
             if (LauncherSupport::isAtLauncher(toUtf8(ProcessUtils::getProcessCommandLine(process.processId)))) running = true;
         }
         if (!running) return true;
-        if (Ui::showDialog(L"ATLauncher Is Running", L"Close ATLauncher before changing this instance's commands, then click Retry.",
-            Ui::DialogTone::Warning, {{IDRETRY, L"Retry", true}, {IDCANCEL, L"Cancel"}}, IDCANCEL) != IDRETRY) return false;
+        if (InstallerWindow::show(InstallerTexts::closeAtLauncher(brand(), isUninstalling)) != InstallerTexts::TryAgain) return false;
     }
 }
 
 // Overwrites any existing pre-launch command; users run their own commands from prelaunch.txt.
 static InstallResult installPreLaunchCommandCfg(const fs::path& cfgFile, const std::string& command) {
     std::ifstream fin(cfgFile);
-    if (!fin.is_open()) return {false, "Cannot read " + cfgFile.u8string()};
+    if (!fin.is_open()) return {false, InstallerTexts::cannotAccess(cfgFile)};
 
     std::vector<std::string> lines;
     std::string line;
@@ -2917,30 +2026,30 @@ static InstallResult installPreLaunchCommandCfg(const fs::path& cfgFile, const s
         if (!line.empty() && line.back() == '\r') line.pop_back();
         lines.push_back(line);
     }
-    if (fin.bad()) return {false, "Cannot read " + cfgFile.u8string()};
+    if (fin.bad()) return {false, InstallerTexts::cannotAccess(cfgFile)};
     fin.close();
 
     try {
         ConfigFile::writeLines(cfgFile, InstanceCfg::update(lines, command));
-        return {true, ""};
+        return {true};
     } catch (const std::exception& e) {
-        return {false, e.what()};
+        return {false, InstallerTexts::failureOf(e)};
     }
 }
 
 
 static InstallResult installPreLaunchCommandJson(const fs::path& jsonFile, const std::string& command) {
-    if (!ensureAtLauncherClosed()) return {false, "Installation cancelled; close ATLauncher and retry."};
+    if (!ensureAtLauncherClosed(command.empty())) return {false, {}, true};
     try {
         std::ifstream fin(jsonFile, std::ios::binary);
-        if (!fin) return {false, "Cannot read " + jsonFile.u8string()};
+        if (!fin) return {false, InstallerTexts::cannotAccess(jsonFile)};
         std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-        if (fin.bad()) return {false, "Cannot read " + jsonFile.u8string()};
+        if (fin.bad()) return {false, InstallerTexts::cannotAccess(jsonFile)};
         fin.close();
         ConfigFile::write(jsonFile, InstanceJson::update(InstanceJson::parse(text), command));
-        return {true, ""};
+        return {true};
     } catch (const std::exception& e) {
-        return {false, e.what()};
+        return {false, InstallerTexts::failureOf(e)};
     }
 }
 
@@ -2962,26 +2071,35 @@ static void saveLaunchers() {
     }
 }
 
-static bool killLaunchers() {
+static std::wstring launcherName(const std::wstring& imageName) {
+    if (iequalsW(imageName, L"prismlauncher.exe")) return L"Prism Launcher";
+    if (iequalsW(imageName, L"multimc.exe")) return L"MultiMC";
+    return fs::path(imageName).stem().wstring();
+}
+
+// Returns the name of a launcher that did not close, or nothing.
+static std::wstring killLaunchers() {
     auto launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
     for (const auto& launcher : launchers) {
         HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launcher.processId);
         if (!process) {
             if (GetLastError() == ERROR_INVALID_PARAMETER) continue; // Already exited.
-            return false;
+            return launcherName(launcher.exeName);
         }
         bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
         if (!exited && TerminateProcess(process, 1)) exited = WaitForSingleObject(process, 10000) == WAIT_OBJECT_0;
         CloseHandle(process);
-        if (!exited) return false;
+        if (!exited) return launcherName(launcher.exeName);
     }
-    return ProcessUtils::findProcessesByImageNames(launcherImageNames).empty();
+    launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
+    return launchers.empty() ? L"" : launcherName(launchers[0].exeName);
 }
 
 // Installs or removes the command. A running launcher would write its own copy of the settings back.
 static InstallResult updateCfgWithLaunchersClosed(const fs::path& cfgFile, const std::string& command) {
     saveLaunchers();
-    if (!killLaunchers()) return {false, "Could not close Prism/MultiMC. Close the launcher and retry."};
+    const auto running = killLaunchers();
+    if (!running.empty()) return {false, {InstallerTexts::Failure::Reason::Launcher, running}};
     return installPreLaunchCommandCfg(cfgFile, command);
 }
 
@@ -3128,18 +2246,7 @@ static int runLauncherMode() {
     try {
         logMsg("[Updater] Starting update check...");
         if (Updater::maybeUpdate()) {
-            Ui::showDialog(
-                toWide(g_projectName + " — Restart Required"),
-                toWide("UPDATE INSTALLED\n\nPlease start the instance again.\n\n"
-                       + g_projectName + " updated itself. The game launch was stopped so the updated EXE can be applied safely.\n\n"
-                       "Close this message, then click Play / Launch again in your launcher."),
-                Ui::DialogTone::Success,
-                {{IDOK, L"OK", true}},
-                IDOK,
-                true,
-                L"Update Installed",
-                760
-            );
+            InstallerWindow::show(InstallerTexts::restartInstance(brand()));
             const fs::path updatedExe = getExeDir() / getStableExeFileName();
             WatcherProcess::spawn(L"\"" + updatedExe.wstring() + L"\" " + WATCHER_ARG, workingDir, workingDir / L"watcher-stdio.log");
             return 1;
@@ -3174,7 +2281,7 @@ static int runLauncherMode() {
 
 static int runInstallMode() {
     const fs::path instanceDir = resolveInstanceRootDir();
-    if (LauncherSupport::isMcsr(instanceDir)) { showMcsrManagedWarning(); return 1; }
+    if (LauncherSupport::isMcsr(instanceDir)) { InstallerWindow::show(InstallerTexts::managedByMcsr(brand())); return 1; }
     fs::path exeDir = getExeDir();
     fs::path exePath = getExePath();
     std::wstring exeFilename = exePath.filename().wstring();
@@ -3194,17 +2301,7 @@ static int runInstallMode() {
             UpdateInstall::copyWithRetry(exePath, stableExe);
             exeFilename = stableFilename;
         } catch (const std::exception& e) {
-            Ui::showDialog(
-                toWide(g_projectName + " — Error"),
-                toWide("Failed to create/replace " + toUtf8(stableFilename)
-                    + " next to the current EXE.\n\nReason: " + e.what()),
-                Ui::DialogTone::Error,
-                {{IDOK, L"Exit", true}},
-                IDOK,
-                true,
-                L"Setup Failed",
-                760
-            );
+            InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(e)));
             return 1;
         }
     }
@@ -3213,108 +2310,33 @@ static int runInstallMode() {
 
     // Prepare DLL folder and Defender exclusion
     fs::path persistentDllDir = getPreferredPersistentDllDir();
-    try { fs::create_directories(persistentDllDir); } catch (...) {}
+    std::error_code dllDirError;
+    fs::create_directories(persistentDllDir, dllDirError);
 
     if (!fs::exists(persistentDllDir)) {
-        Ui::showDialog(
-            toWide(g_projectName + " — Error"),
-            toWide("Could not create DLL folder:\n" + persistentDllDir.u8string()),
-            Ui::DialogTone::Error,
-            {{IDOK, L"Exit", true}},
-            IDOK,
-            true,
-            L"Setup Failed",
-            760
-        );
+        const fs::filesystem_error error("Could not create the DLL folder", persistentDllDir, dllDirError);
+        InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(error)));
         return 1;
     }
 
     // Check Defender exclusion
 #if defined(EASYINJECT_REDUCED_AV_HEURISTICS)
-    bool folderExcluded = Defender::isExclusionPresent(persistentDllDir.wstring());
-    if (!folderExcluded) {
-        int consent = Ui::showDialog(
-            toWide(g_projectName + " v" + g_version + " — Defender Exclusion"),
-            toWide("Windows Defender may quarantine the injected DLLs.\n\n"
-                   "With your approval, this installer will add only this DLL directory as an exclusion:\n"
-                   + persistentDllDir.u8string() + "\n\n"
-                   "A UAC prompt may appear. Choose Continue to add it, Skip to continue without it, or Exit."),
-            Ui::DialogTone::Question,
-            {{IDYES, L"Continue", true}, {IDNO, L"Skip"}, {IDCANCEL, L"Exit"}},
-            IDCANCEL, true, L"Windows Defender Exclusion Needed", 820);
-        if (consent == IDCANCEL) return 1;
-        if (consent == IDYES) {
-            auto result = Defender::ensureExclusionWithSingleUac(persistentDllDir);
-            if (!result.success) {
-                int proceed = Ui::showDialog(
-                    toWide(g_projectName + " — Defender Exclusion Failed"),
-                    toWide("Could not add or verify the Defender exclusion.\n\n"
-                           "You can add this folder manually in Windows Security:\n" + persistentDllDir.u8string()
-                           + "\n\nDetails: " + result.details + "\n\nContinue installation without it?"),
-                    Ui::DialogTone::Warning,
-                    {{IDYES, L"Continue anyway", true}, {IDCANCEL, L"Exit"}},
-                    IDCANCEL, true, L"Manual Action Required", 860);
-                if (proceed != IDYES) return 1;
-            }
-        }
-    }
+    const InstallerTexts::Exclusions exclusions{persistentDllDir, {}};
+    const auto isPresent = [&] { return Defender::isExclusionPresent(persistentDllDir.wstring()); };
+    const auto add = [&] { return Defender::ensureExclusionWithSingleUac(persistentDllDir); };
 #else
-    bool folderExcluded = Defender::isExclusionPresent(persistentDllDir.wstring());
-    bool exeExcluded = Defender::isExclusionPresent(stableExe.wstring());
-
-    if (!folderExcluded || !exeExcluded) {
-        int consent = Ui::showDialog(
-            toWide(g_projectName + " v" + g_version + " — Defender Exclusion"),
-            toWide("Windows Defender Exclusion Needed\n\n"
-                   "This installer needs to add exclusions so Windows Defender does not quarantine the injected DLLs.\n\n"
-                   "Folder:\n" + persistentDllDir.u8string() + "\n\n"
-                   "EXE:\n" + stableExe.u8string() + "\n\n"
-                   "A UAC prompt may appear. Click Yes to add the exclusion.\n\n"
-                   "Choose Continue to add exclusions, Skip to continue without them, or Exit."),
-            Ui::DialogTone::Question,
-            {
-                {IDYES, L"Continue", true},
-                {IDNO, L"Skip (not recommended)"},
-                {IDCANCEL, L"Exit"}
-            },
-            IDCANCEL,
-            true,
-            L"Windows Defender Exclusion Needed",
-            820
-        );
-
-        if (consent == IDCANCEL) return 1;
-        if (consent == IDYES) {
-            auto result = Defender::ensureExclusionWithSingleUac(persistentDllDir, stableExe);
-            if (!result.success) {
-                int manual = Ui::showDialog(
-                    toWide(g_projectName + " — Defender Exclusion Required"),
-                    toWide("Could not add Defender exclusion automatically.\n\n"
-                           "Please manually add this folder to Windows Defender exclusions:\n"
-                           + persistentDllDir.u8string() + "\n\n"
-                           "Steps:\n"
-                           "1. Open Windows Security\n"
-                           "2. Go to Virus & threat protection > Manage settings\n"
-                           "3. Scroll to Exclusions > Add or remove exclusions\n"
-                           "4. Click Add an exclusion > Folder\n"
-                           "5. Select the folder above\n\n"
-                           "Details: " + result.details + "\n\n"
-                           "Click Continue anyway to proceed, or Exit to cancel setup."),
-                    Ui::DialogTone::Warning,
-                    {
-                        {IDOK, L"Continue anyway", true},
-                        {IDCANCEL, L"Exit"}
-                    },
-                    IDCANCEL,
-                    true,
-                    L"Manual Action Required",
-                    860
-                );
-                if (manual == IDCANCEL) return 1;
-            }
-        }
-    }
+    const InstallerTexts::Exclusions exclusions{persistentDllDir, stableExe};
+    const auto isPresent = [&] {
+        return Defender::isExclusionPresent(persistentDllDir.wstring()) && Defender::isExclusionPresent(stableExe.wstring());
+    };
+    const auto add = [&] { return Defender::ensureExclusionWithSingleUac(persistentDllDir, stableExe); };
 #endif
+    const auto addAndLog = [&] {
+        const auto result = add();
+        if (!result.success) logMsg("[Defender] " + result.details);
+        return result.success;
+    };
+    if (!isPresent() && !allowInDefender(brand(), exclusions, addAndLog, isPresent)) return 1;
 
     // Determine subfolder prefix if exe is in minecraft/.minecraft
     std::string subfolderPrefix;
@@ -3337,16 +2359,7 @@ static int runInstallMode() {
             showInstallSuccessDialogWithUninstall(cfgFile, instanceDir);
             InstanceConfig::restartLaunchers();
         } else {
-            Ui::showDialog(
-                toWide(g_projectName + " — Error"),
-                toWide("Installation failed:\n" + result.error),
-                Ui::DialogTone::Error,
-                {{IDOK, L"Exit", true}},
-                IDOK,
-                true,
-                L"Installation Failed",
-                760
-            );
+            InstallerWindow::show(InstallerTexts::installFailed(brand(), result.failure));
             InstanceConfig::restartLaunchers();
         }
         return result.success ? 0 : 1;
@@ -3356,17 +2369,8 @@ static int runInstallMode() {
         if (result.success) {
             InstanceConfig::ensurePrelaunchTxtExists();
             showInstallSuccessDialogWithUninstall(jsonFile, instanceDir);
-        } else {
-            Ui::showDialog(
-                toWide(g_projectName + " — Error"),
-                toWide("Installation failed:\n" + result.error),
-                Ui::DialogTone::Error,
-                {{IDOK, L"Exit", true}},
-                IDOK,
-                true,
-                L"Installation Failed",
-                760
-            );
+        } else if (!result.cancelled) {
+            InstallerWindow::show(InstallerTexts::installFailed(brand(), result.failure));
         }
         return result.success ? 0 : 1;
     }
@@ -3423,7 +2427,7 @@ static int runMode(int argc, wchar_t* argv[], bool& installing) {
 }
 
 static int runAppMain(int argc, wchar_t* argv[]) {
-    enableHighDpiAwareness();
+    InstallerWindow::enableHighDpiAwareness();
 
     // Load branding
     loadBranding();
@@ -3434,16 +2438,7 @@ static int runAppMain(int argc, wchar_t* argv[]) {
     } catch (const std::exception& e) {
         logMsg("[" + g_projectName + "] Unexpected error: " + e.what());
         if (installing) {
-            Ui::showDialog(
-                toWide(g_projectName + " — Error"),
-                toWide("Installation failed:\n" + std::string(e.what())),
-                Ui::DialogTone::Error,
-                {{IDOK, L"Exit", true}},
-                IDOK,
-                true,
-                L"Installation Failed",
-                760
-            );
+            InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(e)));
         }
         return 1;
     }

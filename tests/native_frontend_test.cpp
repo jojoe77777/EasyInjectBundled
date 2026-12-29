@@ -19,8 +19,11 @@ static std::string contents(const fs::path &file) {
     return std::string(std::istreambuf_iterator<char>(in), {});
 }
 
+static std::vector<std::wstring> windowTexts; // Of the windows in which withClicks clicked, one for each click.
+
 template <class F> static void withClicks(HDESK desktop, const std::vector<std::wstring> &buttons, F operation) {
     bool clicked = true;
+    windowTexts.clear();
     std::thread automation([&] {
         if (!SetThreadDesktop(desktop)) {
             clicked = false;
@@ -39,6 +42,9 @@ template <class F> static void withClicks(HDESK desktop, const std::vector<std::
                 clicked = false;
                 return;
             }
+            wchar_t text[2000]{};
+            GetWindowTextW(FindWindowExW(GetParent(button), nullptr, L"Static", nullptr), text, 2000);
+            windowTexts.push_back(text);
             DWORD_PTR result = 0;
             if (!SendMessageTimeoutW(button, BM_CLICK, 0, 0, SMTO_ABORTIFHUNG, 5000, &result)) {
                 clicked = false;
@@ -164,7 +170,56 @@ static void testUninstallClosesLauncher(HDESK desktop, const fs::path &root) {
     require(contents(marker) == "started\n", "the launcher is started once with its data folder");
 }
 
+// The user can leave ATLauncher open, and a file can be open in another program.
+static void testUninstallProblems(HDESK desktop, const fs::path &root) {
+    const auto folder = root / L"problems";
+    fs::create_directories(folder);
+    const auto json = folder / L"instance.json", cfg = folder / L"instance.cfg";
+    const std::string installed = R"({"launcher":{"preLaunchCommand":"run"}})";
+    ConfigFile::write(json, installed);
+    ConfigFile::write(cfg, "[General]\r\nPreLaunchCommand=run\r\n");
+    const auto names = InstanceConfig::atLauncherImageNames;
+    InstanceConfig::atLauncherImageNames = {getExePath().filename().wstring()};
+    withClicks(desktop, {L"Install", L"Install", L"Cancel"}, [&] {
+        const auto result = InstanceConfig::installPreLaunchCommandJson(json, "new");
+        require(!result.success && result.cancelled, "Install checks again, and Cancel ends the installation");
+    });
+    withClicks(desktop, {L"Uninstall", L"Uninstall", L"Cancel", L"Done"}, [&] { showInstallSuccessDialogWithUninstall(json, folder); });
+    InstanceConfig::atLauncherImageNames = names;
+    require(contents(json) == installed, "nothing is changed while ATLauncher is open");
+
+    const HANDLE file = CreateFileW(cfg.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto launchers = InstanceConfig::launcherImageNames;
+    InstanceConfig::launcherImageNames = {L"no launcher.exe"}; // Closes nothing on the PC that runs this test.
+    withClicks(desktop, {L"Uninstall", L"Uninstall", L"Close", L"Done"}, [&] { showInstallSuccessDialogWithUninstall(cfg, folder); });
+    CloseHandle(file);
+    InstanceConfig::launcherImageNames = launchers;
+    require(windowTexts[2].find(L"Access to instance.cfg was denied.") != std::wstring::npos &&
+                windowTexts[2].find(cfg.wstring()) != std::wstring::npos,
+            "the window names the file that is in use");
+}
+
 #if !defined(TEST_LITE_INSTALLER)
+static void testDefenderWindows(HDESK desktop) {
+    const InstallerTexts::Exclusions exclusions{L"C:\\dlls", L"C:\\Toolscreen.exe"};
+    const auto run = [&](std::vector<std::wstring> buttons, bool canAdd, bool isPresent) {
+        int added = 0;
+        bool result = false;
+        withClicks(desktop, buttons, [&] {
+            result = allowInDefender(brand(), exclusions, [&] { ++added; return canAdd; }, [&] { return isPresent; });
+        });
+        return std::pair(result, added);
+    };
+    require(run({L"Exit"}, true, true) == std::pair(false, 0), "Exit stops the installation");
+    require(run({L"Add exclusions"}, true, false) == std::pair(true, 1), "the exclusions are added");
+    require(run({L"Skip", L"Go back", L"Skip", L"Continue"}, true, false) == std::pair(true, 0), "nothing is added after Skip");
+    require(run({L"Add exclusions", L"Try again", L"Skip", L"Go back", L"Exit"}, false, false) == std::pair(false, 2),
+            "Try again asks Windows again, and Go back returns to the window before");
+    require(run({L"Add exclusions", L"I\u2019ve added them"}, false, true) == std::pair(true, 1), "the user added them");
+    require(run({L"Add exclusions", L"I\u2019ve added them", L"Continue"}, false, false) == std::pair(true, 1),
+            "the installation goes on if the exclusions cannot be checked");
+}
+
 static void testPowerShellPaths() {
     const auto result = ProcessCapture::run(L"\"" + getPowerShellExePath() + L"\" -NoProfile -NonInteractive -Command \""
         + Defender::POWERSHELL_UTF8_OUTPUT + L"'C:\\Users\\Jos\u00e9 \u914d'\"");
@@ -258,11 +313,11 @@ static void testUpdate(HDESK desktop) {
                     GetTickCount64() - start < 5000,
                 "a server that never answers does not hold up the launch");
     }
-    require(!run(1000000, 1000000, {L"Update now", L"OK"}) && contents(target) == "old version",
+    require(!run(1000000, 1000000, {L"Update", L"OK"}) && contents(target) == "old version",
             "a download that stops early is not installed");
-    require(!run(400000, update.size(), {L"Update now", L"OK"}) && contents(target) == "old version",
+    require(!run(400000, update.size(), {L"Update", L"OK"}) && contents(target) == "old version",
             "a download with another size than the release is not installed");
-    require(run(update.size(), update.size(), {L"Update now"}) && contents(target) == update,
+    require(run(update.size(), update.size(), {L"Update"}) && contents(target) == update,
             "the update is installed before the user is told so");
     fs::remove(target);
     UpdateInstall::removePreviousExe(target);
@@ -372,16 +427,16 @@ static DWORD runInstaller(HDESK desktop, const std::wstring &desktopName, const 
 static void testInstallerFolders(HDESK desktop, const std::wstring &desktopName, const fs::path &root) {
     const auto files = [](const fs::path &folder) { return std::distance(fs::directory_iterator(folder), fs::directory_iterator()); };
     const auto downloads = root / L"downloads", gd = root / L"gdlauncher";
-    require(runInstaller(desktop, desktopName, downloads, {L"OK"}) == 1 && files(downloads) == 1,
+    require(runInstaller(desktop, desktopName, downloads, {L"Close"}) == 1 && files(downloads) == 1,
             "outside an instance the installer only explains the setup");
     fs::create_directories(gd);
     const std::string json = R"({"name":"Test","game_configuration":{}})";
     ConfigFile::write(gd / L"instance.json", json);
-    require(runInstaller(desktop, desktopName, gd, {L"OK"}) == 1 && files(gd) == 2 && contents(gd / L"instance.json") == json,
+    require(runInstaller(desktop, desktopName, gd, {L"Close"}) == 1 && files(gd) == 2 && contents(gd / L"instance.json") == json,
             "a GDLauncher instance is not changed");
     const auto stable = downloads / L"EasyInjectBundled.exe";
     ConfigFile::write(stable, "old version");
-    require(runInstaller(desktop, desktopName, downloads, {L"OK"}) == 1 && contents(stable) == contents(getExePath()),
+    require(runInstaller(desktop, desktopName, downloads, {L"Close"}) == 1 && contents(stable) == contents(getExePath()),
             "an EXE that was set up by hand is still replaced, without asking about Defender");
 #if defined(TEST_LITE_INSTALLER)
     // The other variants ask about Defender first.
@@ -627,7 +682,9 @@ int main() {
         }
         testGameFolderMatching(root);
         testUninstallClosesLauncher(desktop, root);
+        testUninstallProblems(desktop, root);
 #if !defined(TEST_LITE_INSTALLER)
+        testDefenderWindows(desktop);
         testPowerShellPaths();
 #endif
 #if !defined(TEST_LITE_INSTALLER) && !defined(EASYINJECT_REDUCED_AV_HEURISTICS)

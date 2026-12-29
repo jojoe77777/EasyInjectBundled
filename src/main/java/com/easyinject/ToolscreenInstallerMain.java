@@ -5,8 +5,6 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
-import javax.swing.*;
-import java.awt.*;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -20,12 +18,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Properties;
-import java.util.concurrent.CountDownLatch;
 import java.util.regex.Pattern;
 
 public final class ToolscreenInstallerMain {
 
-    private static final String INSTALLER_NAME = "Toolscreen Downloader";
     private static final String TARGET_FILE_NAME = "Toolscreen.jar";
     private static final String DEFAULT_RELEASES_URL = "https://github.com/jojoe77777/Toolscreen/releases";
     private static final String DEFAULT_API_URL = "https://api.github.com/repos/jojoe77777/Toolscreen/releases/latest";
@@ -35,24 +31,21 @@ public final class ToolscreenInstallerMain {
     }
 
     public static void main(String[] args) {
-        try {
-            applyDarkTheme();
-        } catch (Throwable ignored) {
-            // ignore
-        }
-
+        Properties props = loadBrandingProperties();
+        InstallerWindows windows = new InstallerWindows(props.getProperty("brand.name", "Toolscreen"),
+            props.getProperty("brand.version", ""));
         int exitCode = 0;
         try {
-            runInstaller();
+            windows.downloaded(runInstaller(props, windows)).show();
         } catch (Throwable t) {
             exitCode = 1;
-            showError("Download failed.\n\n" + buildErrorMessage(t));
+            windows.downloadFailed(InstallerWindows.reason(t)).show();
         }
         System.exit(exitCode);
     }
 
-    private static void runInstaller() throws IOException {
-        Properties props = loadBrandingProperties();
+    /** Returns the downloaded file. */
+    private static File runInstaller(Properties props, InstallerWindows windows) throws IOException {
         String releasesUrl = trimToNull(props.getProperty("update.releasesUrl"));
         if (releasesUrl == null) {
             releasesUrl = DEFAULT_RELEASES_URL;
@@ -96,45 +89,14 @@ public final class ToolscreenInstallerMain {
         File tempFile = new File(installDir, TARGET_FILE_NAME + ".download");
         File outFile = new File(installDir, TARGET_FILE_NAME);
 
-        DownloadResult result = downloadWithProgressUI(asset, tempFile, outFile, latest.tagName);
-        if (result == null || !result.success) {
-            if (tempFile.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                tempFile.delete();
-            }
-            throw new IOException(result != null ? result.message : "Download failed.");
+        try {
+            downloadWithProgress(windows.downloadingInstaller(outFile), asset, tempFile, outFile);
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tempFile.delete();
+            throw e;
         }
-
-        showSuccess(outFile);
-    }
-
-    private static void applyDarkTheme() {
-        Color bg = new Color(43, 43, 43);
-        Color fg = new Color(224, 224, 224);
-        Color fieldBg = new Color(30, 30, 30);
-        Color btnBg = new Color(60, 60, 60);
-        Font baseFont = new Font("Segoe UI", Font.PLAIN, 13);
-        Font btnFont = new Font("Segoe UI", Font.PLAIN, 12);
-
-        UIManager.put("OptionPane.background", bg);
-        UIManager.put("OptionPane.messageForeground", fg);
-        UIManager.put("OptionPane.messageFont", baseFont);
-        UIManager.put("Panel.background", bg);
-        UIManager.put("Panel.foreground", fg);
-        UIManager.put("Label.background", bg);
-        UIManager.put("Label.foreground", fg);
-        UIManager.put("Label.font", baseFont);
-        UIManager.put("Button.background", btnBg);
-        UIManager.put("Button.foreground", fg);
-        UIManager.put("Button.font", btnFont);
-        UIManager.put("Button.border", BorderFactory.createCompoundBorder(
-            BorderFactory.createLineBorder(new Color(80, 80, 80)),
-            BorderFactory.createEmptyBorder(4, 12, 4, 12)
-        ));
-        UIManager.put("TextField.background", fieldBg);
-        UIManager.put("TextField.foreground", fg);
-        UIManager.put("TextField.caretForeground", fg);
-        UIManager.put("TextField.font", new Font("Consolas", Font.PLAIN, 12));
+        return outFile;
     }
 
     private static Properties loadBrandingProperties() {
@@ -365,84 +327,18 @@ public final class ToolscreenInstallerMain {
         }
     }
 
-    private static DownloadResult downloadWithProgressUI(Asset asset, File tempFile, File outFile, String tagName) {
-        final ProgressDialog dialog = new ProgressDialog(INSTALLER_NAME, asset.name, outFile.getAbsolutePath(), tagName);
-        final CountDownLatch done = new CountDownLatch(1);
-        final DownloadResult[] result = new DownloadResult[1];
-
-        SwingWorker<Void, Integer> worker = new SwingWorker<Void, Integer>() {
-            @Override
-            protected Void doInBackground() {
-                try {
-                    File parent = tempFile.getParentFile();
-                    if (parent != null) {
-                        //noinspection ResultOfMethodCallIgnored
-                        parent.mkdirs();
-                    }
-
-                    downloadToFile(asset.browserDownloadUrl, tempFile, new ProgressCallback() {
-                        @Override
-                        public void onProgress(long bytesRead, long totalBytes) {
-                            int pct = -1;
-                            if (totalBytes > 0) {
-                                pct = (int) Math.min(100, (bytesRead * 100L) / totalBytes);
-                            }
-                            dialog.setProgress(bytesRead, totalBytes, pct);
-                        }
-
-                        @Override
-                        public void onStatus(String status) {
-                            dialog.setStatus(status);
-                        }
-                    });
-
-                    DownloadCheck.requireValidJar(tempFile, asset.size, asset.digest);
-
-                    moveIntoPlace(tempFile.toPath(), outFile.toPath());
-                    result[0] = new DownloadResult(true, "OK");
-                } catch (Exception e) {
-                    result[0] = new DownloadResult(false, e.getMessage() != null ? e.getMessage() : "Download failed");
-                }
-                return null;
-            }
-
-            @Override
-            protected void done() {
-                try {
-                    dialog.close();
-                } finally {
-                    done.countDown();
-                }
-            }
-        };
-
+    private static void downloadWithProgress(InstallerDialog window, Asset asset, File tempFile, File outFile) throws IOException {
+        window.open();
         try {
-            SwingUtilities.invokeLater(new Runnable() {
-                @Override
-                public void run() {
-                    dialog.open();
-                }
+            downloadToFile(asset.browserDownloadUrl, tempFile, (bytesRead, contentLength) -> {
+                long total = contentLength > 0 ? contentLength : asset.size;
+                window.setProgress(total > 0 ? (double) bytesRead / total : 0, null);
             });
-        } catch (Throwable ignored) {
-            // ignore
+            DownloadCheck.requireValidJar(tempFile, asset.size, asset.digest);
+            moveIntoPlace(tempFile.toPath(), outFile.toPath());
+        } finally {
+            window.close();
         }
-
-        worker.execute();
-
-        try {
-            done.await();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return new DownloadResult(false, "Interrupted");
-        }
-
-        if (result[0] == null) {
-            return new DownloadResult(false, "Unknown error");
-        }
-        if (result[0].success && (!outFile.isFile() || outFile.length() <= 0)) {
-            return new DownloadResult(false, "Downloaded file is missing or empty");
-        }
-        return result[0];
     }
 
     /** Only an atomic move keeps the installed JAR when the move fails: the other kind deletes it first. */
@@ -471,15 +367,9 @@ public final class ToolscreenInstallerMain {
 
     private interface ProgressCallback {
         void onProgress(long bytesRead, long totalBytes);
-
-        void onStatus(String status);
     }
 
     private static void downloadToFile(String urlStr, File outFile, ProgressCallback cb) throws IOException {
-        if (cb != null) {
-            cb.onStatus("Connecting to GitHub...");
-        }
-
         URL url = new URL(urlStr);
         HttpURLConnection conn = openHttp(url);
         conn.setInstanceFollowRedirects(true);
@@ -515,10 +405,6 @@ public final class ToolscreenInstallerMain {
         }
 
         long total = conn.getContentLengthLong();
-        if (cb != null) {
-            cb.onStatus("Downloading " + outFile.getName() + "...");
-        }
-
         InputStream in = conn.getInputStream();
         OutputStream out = null;
         try {
@@ -564,36 +450,6 @@ public final class ToolscreenInstallerMain {
         return new String(baos.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private static void showSuccess(File outFile) {
-        JOptionPane.showMessageDialog(
-            null,
-            "Toolscreen has been downloaded.\n\nSaved to:\n" + outFile.getAbsolutePath() +
-                "\n\nYou must run that file to install Toolscreen.\nThis JAR was only the downloader.",
-            INSTALLER_NAME,
-            JOptionPane.INFORMATION_MESSAGE
-        );
-    }
-
-    private static void showError(String message) {
-        JOptionPane.showMessageDialog(
-            null,
-            message,
-            INSTALLER_NAME,
-            JOptionPane.ERROR_MESSAGE
-        );
-    }
-
-    private static String buildErrorMessage(Throwable t) {
-        if (t == null) {
-            return "Unknown error.";
-        }
-        String msg = t.getMessage();
-        if (msg == null || msg.trim().isEmpty()) {
-            msg = t.getClass().getSimpleName();
-        }
-        return msg;
-    }
-
     private static final class LatestRelease {
         final String tagName;
         final JsonArray assetsJson;
@@ -615,177 +471,6 @@ public final class ToolscreenInstallerMain {
             this.browserDownloadUrl = browserDownloadUrl;
             this.size = size;
             this.digest = digest;
-        }
-    }
-
-    private static final class DownloadResult {
-        final boolean success;
-        final String message;
-
-        DownloadResult(boolean success, String message) {
-            this.success = success;
-            this.message = message;
-        }
-    }
-
-    private static final class ProgressDialog {
-        private final String title;
-        private final String assetName;
-        private final String targetPath;
-        private final String releaseTag;
-        private JDialog dialog;
-        private JLabel status;
-        private JLabel bytes;
-        private JProgressBar bar;
-
-        ProgressDialog(String title, String assetName, String targetPath, String releaseTag) {
-            this.title = title;
-            this.assetName = assetName;
-            this.targetPath = targetPath;
-            this.releaseTag = releaseTag;
-        }
-
-        void open() {
-            if (dialog != null) {
-                return;
-            }
-
-            final Color bg = new Color(43, 43, 43);
-            final Color fg = new Color(224, 224, 224);
-            final Color subtle = new Color(199, 206, 214);
-
-            dialog = new JDialog((Frame) null, title, false);
-            dialog.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-            dialog.setResizable(false);
-
-            JPanel root = new JPanel(new BorderLayout(0, 10)) {
-                @Override
-                protected void paintComponent(Graphics g) {
-                    g.setColor(bg);
-                    g.fillRect(0, 0, getWidth(), getHeight());
-                    super.paintComponent(g);
-                }
-            };
-            root.setOpaque(false);
-            root.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
-            root.setPreferredSize(new Dimension(560, 220));
-
-            JPanel info = new JPanel();
-            info.setLayout(new BoxLayout(info, BoxLayout.Y_AXIS));
-            info.setOpaque(true);
-            info.setBackground(bg);
-
-            JLabel heading = new JLabel("Downloading the latest Toolscreen release");
-            heading.setForeground(fg);
-            heading.setFont(new Font("Segoe UI", Font.BOLD, 15));
-            heading.setAlignmentX(Component.LEFT_ALIGNMENT);
-            info.add(heading);
-            info.add(Box.createVerticalStrut(8));
-
-            JLabel asset = new JLabel("GitHub asset: " + assetName + (releaseTag != null ? " (" + releaseTag + ")" : ""));
-            asset.setForeground(subtle);
-            asset.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-            asset.setAlignmentX(Component.LEFT_ALIGNMENT);
-            info.add(asset);
-
-            JLabel target = new JLabel("Saving as: " + targetPath);
-            target.setForeground(subtle);
-            target.setFont(new Font("Consolas", Font.PLAIN, 11));
-            target.setAlignmentX(Component.LEFT_ALIGNMENT);
-            info.add(target);
-            info.add(Box.createVerticalStrut(10));
-
-            status = new JLabel("Preparing download...");
-            status.setForeground(fg);
-            status.setFont(new Font("Segoe UI", Font.PLAIN, 12));
-            status.setAlignmentX(Component.LEFT_ALIGNMENT);
-            info.add(status);
-
-            root.add(info, BorderLayout.NORTH);
-
-            bar = new JProgressBar(0, 100);
-            bar.setStringPainted(true);
-            bar.setValue(0);
-            bar.setIndeterminate(true);
-            bar.setBackground(new Color(30, 30, 30));
-            bar.setForeground(new Color(76, 175, 80));
-            bar.setBorder(BorderFactory.createLineBorder(new Color(82, 82, 82)));
-            root.add(bar, BorderLayout.CENTER);
-
-            bytes = new JLabel("Waiting for response...");
-            bytes.setForeground(subtle);
-            bytes.setFont(new Font("Segoe UI", Font.PLAIN, 11));
-            root.add(bytes, BorderLayout.SOUTH);
-
-            dialog.setContentPane(root);
-            dialog.pack();
-            dialog.setLocationRelativeTo(null);
-            dialog.setAlwaysOnTop(true);
-            dialog.setVisible(true);
-        }
-
-        void setStatus(final String value) {
-            SwingUtilities.invokeLater(new Runnable() {
-                @Override
-                public void run() {
-                    if (status != null) {
-                        status.setText(value);
-                    }
-                }
-            });
-        }
-
-        void setProgress(final long bytesRead, final long totalBytes, final int pct) {
-            SwingUtilities.invokeLater(new Runnable() {
-                @Override
-                public void run() {
-                    if (bar == null || bytes == null) {
-                        return;
-                    }
-                    if (pct >= 0) {
-                        bar.setIndeterminate(false);
-                        bar.setValue(pct);
-                        bar.setString(pct + "%");
-                    } else {
-                        bar.setIndeterminate(true);
-                        bar.setString("Working...");
-                    }
-                    if (totalBytes > 0) {
-                        bytes.setText(formatBytes(bytesRead) + " / " + formatBytes(totalBytes));
-                    } else {
-                        bytes.setText(formatBytes(bytesRead));
-                    }
-                }
-            });
-        }
-
-        void close() {
-            SwingUtilities.invokeLater(new Runnable() {
-                @Override
-                public void run() {
-                    if (dialog != null) {
-                        dialog.setVisible(false);
-                        dialog.dispose();
-                        dialog = null;
-                    }
-                }
-            });
-        }
-
-        private static String formatBytes(long value) {
-            if (value < 0) {
-                return "?";
-            }
-            if (value < 1024) {
-                return value + " B";
-            }
-            if (value < 1024L * 1024L) {
-                return String.format("%.1f KB", value / 1024.0);
-            }
-            if (value < 1024L * 1024L * 1024L) {
-                return String.format("%.1f MB", value / (1024.0 * 1024.0));
-            }
-            return String.format("%.2f GB", value / (1024.0 * 1024.0 * 1024.0));
         }
     }
 }

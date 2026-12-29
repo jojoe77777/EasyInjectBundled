@@ -1,0 +1,5 @@
+201 RCDATA "@FONT_DIR@/Figtree-Regular.ttf"
+202 RCDATA "@FONT_DIR@/Figtree-Medium.ttf"
+203 RCDATA "@FONT_DIR@/Figtree-SemiBold.ttf"
+// The license has to be in each copy.
+204 RCDATA "@FONT_DIR@/OFL.txt"

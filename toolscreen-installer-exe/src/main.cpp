@@ -1,10 +1,8 @@
 #include <windows.h>
-#include <commctrl.h>
 #include <winhttp.h>
 
 #include <algorithm>
 #include <cctype>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -14,62 +12,17 @@
 #include <vector>
 
 #include "generated_config.h"
+#include "../../common/installer_texts.h"
+#include "../../common/installer_window.h"
 #include "../../common/update_install.h"
 
 namespace fs = std::filesystem;
 
-#pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "winhttp.lib")
 
-static const wchar_t* kWindowClassName = L"ToolscreenDownloaderWindow";
-static const wchar_t* kInstallerTitle = L"Toolscreen Downloader";
 static const wchar_t* kTargetFileName = L"Toolscreen.exe";
 static const wchar_t* kFallbackApiUrl = L"https://api.github.com/repos/jojoe77777/Toolscreen/releases/latest";
-static const wchar_t* kFallbackReleasesUrl = L"https://github.com/jojoe77777/Toolscreen/releases";
 static const char* kDefaultExeRegex = ".*\\.exe$";
-
-static const UINT WM_APP_SET_STATUS = WM_APP + 1;
-static const UINT WM_APP_SET_FILE_INFO = WM_APP + 2;
-static const UINT WM_APP_SET_PROGRESS = WM_APP + 3;
-static const UINT WM_APP_COMPLETE = WM_APP + 4;
-
-struct StringMessage {
-    std::wstring text;
-};
-
-struct FileInfoMessage {
-    std::wstring assetName;
-    std::wstring releaseTag;
-    std::wstring targetPath;
-};
-
-struct ProgressMessage {
-    unsigned long long bytesRead = 0;
-    unsigned long long totalBytes = 0;
-    int percent = -1;
-};
-
-struct CompletionMessage {
-    bool success = false;
-    std::wstring text;
-};
-
-struct WindowState {
-    HWND hwnd = nullptr;
-    HWND assetLabel = nullptr;
-    HWND targetLabel = nullptr;
-    HWND statusLabel = nullptr;
-    HWND bytesLabel = nullptr;
-    HWND progressBar = nullptr;
-    HFONT headingFont = nullptr;
-    bool finished = false;
-    bool success = false;
-    std::wstring finalMessage;
-};
-
-struct WorkerContext {
-    HWND hwnd = nullptr;
-};
 
 struct HttpResponse {
     int statusCode = 0;
@@ -154,24 +107,6 @@ static fs::path getExePath() {
 static fs::path getExeDir() {
     fs::path exePath = getExePath();
     return exePath.empty() ? fs::current_path() : exePath.parent_path();
-}
-
-static std::wstring formatBytes(unsigned long long value) {
-    wchar_t buffer[64];
-    if (value < 1024ULL) {
-        swprintf_s(buffer, L"%llu B", value);
-        return buffer;
-    }
-    if (value < 1024ULL * 1024ULL) {
-        swprintf_s(buffer, L"%.1f KB", static_cast<double>(value) / 1024.0);
-        return buffer;
-    }
-    if (value < 1024ULL * 1024ULL * 1024ULL) {
-        swprintf_s(buffer, L"%.1f MB", static_cast<double>(value) / (1024.0 * 1024.0));
-        return buffer;
-    }
-    swprintf_s(buffer, L"%.2f GB", static_cast<double>(value) / (1024.0 * 1024.0 * 1024.0));
-    return buffer;
 }
 
 static std::wstring deriveLatestReleaseApiUrl(const std::wstring& releasesUrl) {
@@ -410,8 +345,7 @@ static HttpResponse get(const std::wstring& url) {
 static bool downloadToFile(
     const std::wstring& url,
     const fs::path& outFile,
-    const std::function<void(unsigned long long, unsigned long long)>& progress,
-    const std::function<void(const std::wstring&)>& status,
+    const InstallerWindow::Report& progress,
     std::wstring& errorMessage
 ) {
     URL_COMPONENTS parts{};
@@ -426,10 +360,6 @@ static bool downloadToFile(
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) {
         errorMessage = L"Failed to parse the download URL.";
         return false;
-    }
-
-    if (status) {
-        status(L"Connecting to GitHub...");
     }
 
     HINTERNET session = WinHttpOpen(L"Toolscreen-Downloader/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -506,10 +436,6 @@ static bool downloadToFile(
         return false;
     }
 
-    if (status) {
-        status(L"Downloading Toolscreen.exe...");
-    }
-
     unsigned long long totalRead = 0;
     DWORD available = 0;
     DWORD read = 0;
@@ -535,9 +461,7 @@ static bool downloadToFile(
         }
 
         totalRead += read;
-        if (progress) {
-            progress(totalRead, totalBytes);
-        }
+        progress(totalRead, totalBytes);
     }
 
     output.close();
@@ -588,26 +512,6 @@ static Asset chooseAsset(const std::vector<std::string>& assets, const std::stri
     return {};
 }
 
-static void postStatus(HWND hwnd, const std::wstring& text) {
-    PostMessageW(hwnd, WM_APP_SET_STATUS, 0, reinterpret_cast<LPARAM>(new StringMessage{text}));
-}
-
-static void postFileInfo(HWND hwnd, const std::wstring& assetName, const std::wstring& releaseTag, const std::wstring& targetPath) {
-    PostMessageW(hwnd, WM_APP_SET_FILE_INFO, 0, reinterpret_cast<LPARAM>(new FileInfoMessage{assetName, releaseTag, targetPath}));
-}
-
-static void postProgress(HWND hwnd, unsigned long long bytesRead, unsigned long long totalBytes) {
-    int percent = -1;
-    if (totalBytes > 0) {
-        percent = static_cast<int>(std::min<unsigned long long>(100ULL, (bytesRead * 100ULL) / totalBytes));
-    }
-    PostMessageW(hwnd, WM_APP_SET_PROGRESS, 0, reinterpret_cast<LPARAM>(new ProgressMessage{bytesRead, totalBytes, percent}));
-}
-
-static void postCompletion(HWND hwnd, bool success, const std::wstring& text) {
-    PostMessageW(hwnd, WM_APP_COMPLETE, 0, reinterpret_cast<LPARAM>(new CompletionMessage{success, text}));
-}
-
 static bool moveIntoPlace(const fs::path& sourceFile, const fs::path& targetFile, std::wstring& errorMessage) {
     if (MoveFileExW(sourceFile.c_str(), targetFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return true;
@@ -623,12 +527,8 @@ static bool moveIntoPlace(const fs::path& sourceFile, const fs::path& targetFile
     return false;
 }
 
-static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
-    WorkerContext* context = reinterpret_cast<WorkerContext*>(parameter);
-    if (context == nullptr || context->hwnd == nullptr) {
-        return 1;
-    }
-
+// Returns what went wrong, or nothing.
+static std::wstring downloadToolscreen(const fs::path& targetFile, const InstallerWindow::Report& progress) {
     std::wstring apiUrl = toWide(TOOLSCREEN_INSTALLER_API_URL);
     if (trimWide(apiUrl).empty()) {
         apiUrl = deriveLatestReleaseApiUrl(toWide(TOOLSCREEN_INSTALLER_RELEASES_URL));
@@ -637,17 +537,9 @@ static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
         apiUrl = kFallbackApiUrl;
     }
 
-    std::wstring releasesUrl = toWide(TOOLSCREEN_INSTALLER_RELEASES_URL);
-    if (trimWide(releasesUrl).empty()) {
-        releasesUrl = kFallbackReleasesUrl;
-    }
-
-    postStatus(context->hwnd, L"Checking GitHub releases...");
     HttpResponse response = Http::get(apiUrl);
     if (!response.success || response.body.empty()) {
-        std::wstring message = response.errorMessage.empty() ? L"Could not fetch the latest Toolscreen release." : response.errorMessage;
-        postCompletion(context->hwnd, false, message);
-        return 1;
+        return response.errorMessage.empty() ? L"Could not fetch the latest Toolscreen release." : response.errorMessage;
     }
 
     std::string tagName = Json::getString(response.body, "tag_name");
@@ -657,26 +549,17 @@ static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
     std::string canonicalName = std::string(TOOLSCREEN_INSTALLER_BRAND_NAME) + "-" + releaseVersion + "-double-click-me.exe";
     Asset asset = chooseAsset(assets, canonicalName, "Toolscreen.exe");
     if (asset.name.empty() || asset.downloadUrl.empty()) {
-        postCompletion(context->hwnd, false, L"The latest GitHub release did not contain a downloadable Toolscreen EXE asset.");
-        return 1;
+        return L"The latest GitHub release did not contain a downloadable Toolscreen EXE asset.";
     }
 
-    fs::path installDir = getExeDir();
-    fs::path targetFile = installDir / kTargetFileName;
-    fs::path tempFile = installDir / L"Toolscreen.exe.download";
-
-    postFileInfo(context->hwnd, toWide(asset.name), toWide(tagName), targetFile.wstring());
+    const fs::path tempFile = targetFile.parent_path() / L"Toolscreen.exe.download";
+    const uint64_t assetSize = asset.size > 0 ? static_cast<uint64_t>(asset.size) : 0;
 
     std::wstring downloadError;
     bool downloadOk = Http::downloadToFile(
         toWide(asset.downloadUrl),
         tempFile,
-        [context](unsigned long long bytesRead, unsigned long long totalBytes) {
-            postProgress(context->hwnd, bytesRead, totalBytes);
-        },
-        [context](const std::wstring& status) {
-            postStatus(context->hwnd, status);
-        },
+        [&](uint64_t bytesRead, uint64_t totalBytes) { progress(bytesRead, totalBytes ? totalBytes : assetSize); },
         downloadError
     );
 
@@ -685,20 +568,15 @@ static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
             std::error_code ignored;
             fs::remove(tempFile, ignored);
         }
-        std::wstring message = downloadError.empty() ? L"The Toolscreen download failed." : downloadError;
-        postCompletion(context->hwnd, false, message);
-        return 1;
+        return downloadError.empty() ? L"The Toolscreen download failed." : downloadError;
     }
 
     // Without a Content-Length, a dropped connection looks like the end of the file.
-    if (asset.size > 0 && fs::file_size(tempFile) != static_cast<uintmax_t>(asset.size)) {
+    if (assetSize && fs::file_size(tempFile) != assetSize) {
         std::error_code ignored;
         fs::remove(tempFile, ignored);
-        postCompletion(context->hwnd, false, L"The download was cut off. Please try again.");
-        return 1;
+        return L"The download was cut off. Please try again.";
     }
-
-    postStatus(context->hwnd, L"Finalizing Toolscreen.exe...");
 
     std::wstring moveError;
     if (!moveIntoPlace(tempFile, targetFile, moveError)) {
@@ -706,220 +584,27 @@ static DWORD WINAPI downloadWorkerProc(LPVOID parameter) {
             std::error_code ignored;
             fs::remove(tempFile, ignored);
         }
-        postCompletion(context->hwnd, false, moveError);
+        return moveError;
+    }
+    return {};
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    InstallerWindow::enableHighDpiAwareness();
+    const InstallerTexts::Brand brand{toWide(TOOLSCREEN_INSTALLER_BRAND_NAME), toWide(TOOLSCREEN_INSTALLER_BRAND_VERSION)};
+    const fs::path targetFile = getExeDir() / kTargetFileName;
+
+    std::wstring error;
+    try {
+        InstallerWindow::showWhile(InstallerTexts::downloading(brand, targetFile),
+                                   [&](const InstallerWindow::Report& progress) { error = downloadToolscreen(targetFile, progress); });
+    } catch (const std::exception& e) {
+        error = InstallerTexts::decode(e.what());
+    }
+    if (!error.empty()) {
+        InstallerWindow::show(InstallerTexts::downloadFailed(brand, error));
         return 1;
     }
-
-    std::wstring successMessage =
-        L"Toolscreen has been downloaded.\n\nSaved to:\n" + targetFile.wstring() +
-        L"\n\nYou must run that file to install Toolscreen.\nThis EXE was only the downloader.";
-    postCompletion(context->hwnd, true, successMessage);
+    InstallerWindow::show(InstallerTexts::downloaded(brand, targetFile));
     return 0;
-}
-
-static void applyControlFont(HWND control, HFONT font) {
-    SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-}
-
-static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    WindowState* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
-    switch (message) {
-    case WM_NCCREATE: {
-        CREATESTRUCTW* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-    }
-    case WM_CREATE: {
-        state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (state == nullptr) {
-            return -1;
-        }
-
-        HINSTANCE instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
-        HFONT defaultFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        LOGFONTW headingLogFont{};
-        GetObjectW(defaultFont, sizeof(headingLogFont), &headingLogFont);
-        headingLogFont.lfHeight = -20;
-        headingLogFont.lfWeight = FW_BOLD;
-        wcscpy_s(headingLogFont.lfFaceName, L"Segoe UI");
-        state->headingFont = CreateFontIndirectW(&headingLogFont);
-
-        HWND heading = CreateWindowExW(0, L"STATIC", L"Downloading the latest Toolscreen release",
-            WS_CHILD | WS_VISIBLE, 20, 18, 520, 24, hwnd, nullptr, instance, nullptr);
-        applyControlFont(heading, state->headingFont);
-
-        state->assetLabel = CreateWindowExW(0, L"STATIC", L"GitHub asset: resolving...",
-            WS_CHILD | WS_VISIBLE, 20, 52, 520, 20, hwnd, nullptr, instance, nullptr);
-        applyControlFont(state->assetLabel, defaultFont);
-
-        state->targetLabel = CreateWindowExW(0, L"STATIC", L"Saving as: Toolscreen.exe",
-            WS_CHILD | WS_VISIBLE, 20, 74, 520, 20, hwnd, nullptr, instance, nullptr);
-        applyControlFont(state->targetLabel, defaultFont);
-
-        state->statusLabel = CreateWindowExW(0, L"STATIC", L"Preparing download...",
-            WS_CHILD | WS_VISIBLE, 20, 104, 520, 20, hwnd, nullptr, instance, nullptr);
-        applyControlFont(state->statusLabel, defaultFont);
-
-        state->progressBar = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
-            WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 20, 132, 520, 22, hwnd, nullptr, instance, nullptr);
-        SendMessageW(state->progressBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        SendMessageW(state->progressBar, PBM_SETPOS, 0, 0);
-
-        state->bytesLabel = CreateWindowExW(0, L"STATIC", L"Waiting for response...",
-            WS_CHILD | WS_VISIBLE, 20, 160, 520, 20, hwnd, nullptr, instance, nullptr);
-        applyControlFont(state->bytesLabel, defaultFont);
-        return 0;
-    }
-    case WM_APP_SET_STATUS: {
-        StringMessage* payload = reinterpret_cast<StringMessage*>(lParam);
-        if (state != nullptr && payload != nullptr && state->statusLabel != nullptr) {
-            SetWindowTextW(state->statusLabel, payload->text.c_str());
-        }
-        delete payload;
-        return 0;
-    }
-    case WM_APP_SET_FILE_INFO: {
-        FileInfoMessage* payload = reinterpret_cast<FileInfoMessage*>(lParam);
-        if (state != nullptr && payload != nullptr) {
-            std::wstring assetText = L"GitHub asset: " + payload->assetName;
-            if (!payload->releaseTag.empty()) {
-                assetText += L" (" + payload->releaseTag + L")";
-            }
-            SetWindowTextW(state->assetLabel, assetText.c_str());
-            SetWindowTextW(state->targetLabel, (L"Saving as: " + payload->targetPath).c_str());
-        }
-        delete payload;
-        return 0;
-    }
-    case WM_APP_SET_PROGRESS: {
-        ProgressMessage* payload = reinterpret_cast<ProgressMessage*>(lParam);
-        if (state != nullptr && payload != nullptr && state->progressBar != nullptr && state->bytesLabel != nullptr) {
-            int percent = payload->percent < 0 ? 0 : payload->percent;
-            SendMessageW(state->progressBar, PBM_SETPOS, percent, 0);
-            if (payload->totalBytes > 0) {
-                std::wstring text = formatBytes(payload->bytesRead) + L" / " + formatBytes(payload->totalBytes);
-                SetWindowTextW(state->bytesLabel, text.c_str());
-            } else {
-                SetWindowTextW(state->bytesLabel, formatBytes(payload->bytesRead).c_str());
-            }
-        }
-        delete payload;
-        return 0;
-    }
-    case WM_APP_COMPLETE: {
-        CompletionMessage* payload = reinterpret_cast<CompletionMessage*>(lParam);
-        if (state != nullptr && payload != nullptr) {
-            state->finished = true;
-            state->success = payload->success;
-            state->finalMessage = payload->text;
-        }
-        delete payload;
-        DestroyWindow(hwnd);
-        return 0;
-    }
-    case WM_CLOSE:
-        if (state != nullptr && !state->finished) {
-            return 0;
-        }
-        DestroyWindow(hwnd);
-        return 0;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    case WM_NCDESTROY:
-        if (state != nullptr && state->headingFont != nullptr) {
-            DeleteObject(state->headingFont);
-            state->headingFont = nullptr;
-        }
-        return 0;
-    default:
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-    }
-}
-
-static bool registerWindowClass(HINSTANCE instance) {
-    WNDCLASSEXW windowClass{};
-    windowClass.cbSize = sizeof(windowClass);
-    windowClass.lpfnWndProc = windowProc;
-    windowClass.hInstance = instance;
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    windowClass.hIconSm = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-    windowClass.lpszClassName = kWindowClassName;
-    return RegisterClassExW(&windowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
-}
-
-static HWND createMainWindow(HINSTANCE instance, WindowState* state) {
-    int width = 580;
-    int height = 235;
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int screenHeight = GetSystemMetrics(SM_CYSCREEN);
-    int x = std::max(0, (screenWidth - width) / 2);
-    int y = std::max(0, (screenHeight - height) / 2);
-
-    return CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        kWindowClassName,
-        kInstallerTitle,
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-        x,
-        y,
-        width,
-        height,
-        nullptr,
-        nullptr,
-        instance,
-        state
-    );
-}
-
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    INITCOMMONCONTROLSEX controls{};
-    controls.dwSize = sizeof(controls);
-    controls.dwICC = ICC_PROGRESS_CLASS;
-    InitCommonControlsEx(&controls);
-
-    if (!registerWindowClass(instance)) {
-        MessageBoxW(nullptr, L"The downloader window could not be created.", kInstallerTitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
-        return 1;
-    }
-
-    WindowState state;
-    HWND hwnd = createMainWindow(instance, &state);
-    if (hwnd == nullptr) {
-        MessageBoxW(nullptr, L"The downloader window could not be created.", kInstallerTitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
-        return 1;
-    }
-    state.hwnd = hwnd;
-
-    WorkerContext workerContext;
-    workerContext.hwnd = hwnd;
-
-    HANDLE workerThread = CreateThread(nullptr, 0, downloadWorkerProc, &workerContext, 0, nullptr);
-    if (workerThread == nullptr) {
-        DestroyWindow(hwnd);
-        MessageBoxW(nullptr, L"The downloader worker could not be started.", kInstallerTitle, MB_OK | MB_ICONERROR | MB_TOPMOST);
-        return 1;
-    }
-
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
-
-    MSG message{};
-    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-
-    WaitForSingleObject(workerThread, INFINITE);
-    CloseHandle(workerThread);
-
-    UINT flags = MB_OK | MB_TOPMOST | (state.success ? MB_ICONINFORMATION : MB_ICONERROR);
-    std::wstring finalMessage = state.finalMessage.empty()
-        ? (state.success ? L"Toolscreen has been downloaded." : L"Toolscreen download failed.")
-        : state.finalMessage;
-    MessageBoxW(nullptr, finalMessage.c_str(), kInstallerTitle, flags);
-    return state.success ? 0 : 1;
 }

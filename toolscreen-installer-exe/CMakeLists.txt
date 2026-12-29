@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(ToolscreenDownloaderExe LANGUAGES CXX RC)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/../common/installer_window.cmake")
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -32,6 +34,7 @@ endmacro()
 read_branding_property("update.latestReleaseApiUrl" INSTALLER_API_URL "https://api.github.com/repos/jojoe77777/Toolscreen/releases/latest")
 read_branding_property("update.releasesUrl" INSTALLER_RELEASES_URL "https://github.com/jojoe77777/Toolscreen/releases")
 read_branding_property("brand.name" INSTALLER_BRAND_NAME "Toolscreen")
+read_branding_property("brand.version" INSTALLER_BRAND_VERSION "1.0")
 
 file(TO_CMAKE_PATH "${APP_ICON_FILE}" APP_ICON_FILE_RC)
 
@@ -68,11 +71,13 @@ target_compile_definitions(ToolscreenDownloaderExe PRIVATE
 )
 
 target_link_libraries(ToolscreenDownloaderExe PRIVATE
-    Comctl32
+    easyinject_installer_window
     Kernel32
     User32
     Winhttp
 )
+
+easyinject_embed_fonts(ToolscreenDownloaderExe)
 
 if(MSVC)
     target_link_options(ToolscreenDownloaderExe PRIVATE /Brepro)

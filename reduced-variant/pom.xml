@@ -77,6 +77,10 @@
                 <includes><include>Toolscreen-macos.zip</include></includes>
             </resource>
             <resource>
+                <directory>${root.dir}/fonts</directory>
+                <targetPath>fonts</targetPath>
+            </resource>
+            <resource>
                 <directory>${root.dir}/src/main/resources</directory>
             </resource>
         </resources>

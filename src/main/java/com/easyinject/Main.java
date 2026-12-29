@@ -1,5 +1,7 @@
 package com.easyinject;
 
+import com.easyinject.InstallerDialog.Answer;
+import com.easyinject.InstallerWindows.Failure;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -151,36 +153,8 @@ public class Main {
         }
     }
 
-    /**
-     * Apply a dark theme to Swing UIManager defaults.
-     */
-    static void applyDarkTheme() {
-        java.awt.Color bg = new java.awt.Color(43, 43, 43);
-        java.awt.Color fg = new java.awt.Color(224, 224, 224);
-        java.awt.Color fieldBg = new java.awt.Color(30, 30, 30);
-        java.awt.Color btnBg = new java.awt.Color(60, 60, 60);
-        java.awt.Font baseFont = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 13);
-        java.awt.Font btnFont = new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, 12);
-
-        javax.swing.UIManager.put("OptionPane.background", bg);
-        javax.swing.UIManager.put("OptionPane.messageForeground", fg);
-        javax.swing.UIManager.put("OptionPane.messageFont", baseFont);
-        javax.swing.UIManager.put("Panel.background", bg);
-        javax.swing.UIManager.put("Panel.foreground", fg);
-        javax.swing.UIManager.put("Label.background", bg);
-        javax.swing.UIManager.put("Label.foreground", fg);
-        javax.swing.UIManager.put("Label.font", baseFont);
-        javax.swing.UIManager.put("Button.background", btnBg);
-        javax.swing.UIManager.put("Button.foreground", fg);
-        javax.swing.UIManager.put("Button.font", btnFont);
-        javax.swing.UIManager.put("Button.border", javax.swing.BorderFactory.createCompoundBorder(
-            javax.swing.BorderFactory.createLineBorder(new java.awt.Color(80, 80, 80)),
-            javax.swing.BorderFactory.createEmptyBorder(4, 12, 4, 12)
-        ));
-        javax.swing.UIManager.put("TextField.background", fieldBg);
-        javax.swing.UIManager.put("TextField.foreground", fg);
-        javax.swing.UIManager.put("TextField.caretForeground", fg);
-        javax.swing.UIManager.put("TextField.font", new java.awt.Font("Consolas", java.awt.Font.PLAIN, 12));
+    private static InstallerWindows windows() {
+        return new InstallerWindows(PROJECT_NAME, VERSION);
     }
 
     public static void main(String[] args) {
@@ -188,7 +162,7 @@ public class Main {
             System.exit(runOnMac(args));
             return;
         }
-        OsCheck.requireWindowsOrExit(PROJECT_NAME);
+        OsCheck.requireWindowsOrExit(windows());
         chooseJnaFolder();
 
         // Internal elevated helper mode (used to ensure Defender exclusions with a single UAC prompt).
@@ -224,7 +198,7 @@ public class Main {
         try {
             return MacInstaller.run(new File(getJarPath()).getParentFile());
         } catch (Exception e) {
-            showErrorDialog(escapeHtml(e.getMessage() != null ? e.getMessage() : e.toString()));
+            showFailedWindow(Failure.other(InstallerWindows.reason(e)));
             return 1;
         }
     }
@@ -298,7 +272,7 @@ public class Main {
      */
     private static int showDoubleClickWarning() {
         if (isMcsrLauncherInstance(resolveInstanceDirFromJar())) {
-            showMcsrLauncherWarning();
+            windows().mcsrLauncher().show();
             return 1;
         }
 
@@ -314,8 +288,7 @@ public class Main {
         }
         File jarDir = jarFile != null ? jarFile.getParentFile() : null;
         if (jarDir == null) {
-            showErrorDialog("Could not resolve the current JAR path to create " + getStableSelfJarFileName() + ".\n\n" +
-                "Please run this from a JAR file (not from an IDE/classpath) and try again.");
+            showFailedWindow(Failure.other("The path of this JAR file was not found."));
             return 1;
         }
 
@@ -341,12 +314,7 @@ public class Main {
                     copyWithRetry(jarFile.toPath(), stableJar.toPath());
                 } catch (Throwable copyErr) {
                     // If we can't create the stable jar, don't install a broken prelaunch command.
-                    showErrorDialog(
-                        "Failed to create/replace " + stableJar.getName() + " next to the current JAR.\n\n" +
-                        "This usually means the file is currently in use (busy/locked) or blocked by antivirus.\n\n" +
-                        "Close MultiMC/Prism/any process using it and try again.\n\n" +
-                        "Reason: " + (copyErr.getMessage() != null ? copyErr.getMessage() : copyErr.toString())
-                    );
+                    showFailedWindow(Failure.of(copyErr, stableJar));
                     return 1;
                 }
             }
@@ -357,52 +325,68 @@ public class Main {
         }
 
         String jarRelativePath = (instanceDir.equals(jarDir) ? "" : jarDir.getName() + "/") + jarFilename;
-        String prelaunchCommand = preLaunchCommandCfg(jarRelativePath);
         String prelaunchCommandAtLauncher = "\"$INST_JAVA\" -jar \"$INST_DIR/" + jarRelativePath + "\"";
 
         if (modrinthDetection.error != null) {
             // Same as the native installer: a database we could not read means we cannot tell whether this
             // is a Modrinth instance, so report the error instead of falling through to "no instance found".
-            showErrorDialog("Modrinth integration failed:\n" + modrinthDetection.error);
+            showFailedWindow(Failure.modrinth(modrinthDetection.error));
             return 1;
         }
         ModrinthInstance modrinth = modrinthDetection.instance;
         if (modrinth != null) {
             InstallResult result = installForModrinthProfile(stableJar, jarRelativePath, modrinth);
-            if (result.success) {
-                ensurePrelaunchTxtExists(instanceDir, jarDir);
-                showSuccessDialog(jarRelativePath, modrinth, instanceDir);
-            } else {
-                showErrorDialog(result.error);
-            }
-            return result.success ? 0 : 1;
+            return finishInstall(result, instanceDir, jarDir, () -> clearModrinthPreLaunchHook(modrinth));
         }
 
         File instanceCfg = new File(instanceDir, "instance.cfg");
         File instanceJson = new File(instanceDir, "instance.json");
 
         if (instanceCfg.isFile()) {
-            InstallResult result = installPreLaunchCommand(instanceCfg, prelaunchCommand);
-            if (result.success) {
-                ensurePrelaunchTxtExists(instanceDir, jarDir);
-                showSuccessDialog(jarRelativePath, instanceCfg, instanceDir);
-            } else {
-                showErrorDialog(result.error);
-            }
-            return result.success ? 0 : 1;
+            InstallResult result = installPreLaunchCommand(instanceCfg, preLaunchCommandCfg(jarRelativePath));
+            return finishInstall(result, instanceDir, jarDir, () -> installPreLaunchCommand(instanceCfg, ""));
         } else if (hasSupportedConfig(instanceDir)) {
             InstallResult result = installPreLaunchCommandJson(instanceJson, prelaunchCommandAtLauncher + " " + PRELAUNCH_ARG);
-            if (result.success) {
-                ensurePrelaunchTxtExists(instanceDir, jarDir);
-                showSuccessDialog(jarRelativePath, instanceJson, instanceDir);
-            } else {
-                showErrorDialog(result.error);
-            }
-            return result.success ? 0 : 1;
+            return finishInstall(result, instanceDir, jarDir, () -> installPreLaunchCommandJson(instanceJson, ""));
         } else {
-            showNoInstanceCfgWarning(prelaunchCommand);
+            // Of the launchers with an instance.json, only GDLauncher is turned away.
+            (instanceJson.isFile() ? windows().gdLauncher() : windows().setup()).show();
             return 1;
         }
+    }
+
+    /** Returns the exit code. */
+    private static int finishInstall(InstallResult result, File instanceDir, File jarDir,
+                                     java.util.function.Supplier<InstallResult> uninstaller) {
+        if (!result.success) {
+            if (result.failure != null) {
+                showFailedWindow(result.failure);
+            }
+            return 1;
+        }
+        ensurePrelaunchTxtExists(instanceDir, jarDir);
+
+        InstallerWindows windows = windows();
+        while (windows.installed(instanceDir).show() == Answer.UNINSTALL) {
+            if (windows.uninstallQuestion(instanceDir).show() != Answer.UNINSTALL) {
+                continue;
+            }
+            InstallResult uninstalled = uninstaller.get();
+            if (uninstalled.success) {
+                windows.uninstalled(instanceDir).show();
+                break;
+            }
+            if (uninstalled.failure != null) {
+                windows.uninstallFailed(uninstalled.failure).show();
+            }
+        }
+        restartSavedLaunchersAfterConfirmation();
+        return 0;
+    }
+
+    private static void showFailedWindow(Failure failure) {
+        windows().failed(failure).show();
+        restartSavedLaunchersAfterConfirmation();
     }
 
     private static class ModrinthInstance {
@@ -558,18 +542,6 @@ public class Main {
         return !isInstanceDir(parent) && isInstanceDir(dir) ? dir : parent;
     }
 
-    private static String escapeForErrorDialog(String s) {
-        if (s == null) return "";
-        String trimmed = s.length() > 200 ? s.substring(0, 200) + "…" : s;
-        return trimmed
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("\n", " ")
-            .replace("\r", "");
-    }
-
     // Where the app expands variables, $INST_JAVA is the Java this instance launches with, so the hook keeps
     // working when the installer's own Java is updated, removed or 32-bit. Other app versions get the
     // installer's javaw.exe, which avoids a console window.
@@ -610,12 +582,12 @@ public class Main {
 
     private static InstallResult withModrinthDb(ModrinthInstance modrinth, ModrinthSqlOp op) {
         if (!modrinth.dbFile.exists()) {
-            return new InstallResult(false, "Modrinth App database not found at: " + modrinth.dbFile.getAbsolutePath());
+            return InstallResult.failed(Failure.modrinth("Modrinth App database not found at: " + modrinth.dbFile.getAbsolutePath()));
         }
         try (java.sql.Connection conn = openModrinthDb(modrinth.dbFile, true)) {
             return op.run(conn);
         } catch (Throwable e) {
-            return new InstallResult(false, "Modrinth database error: " + describeThrowable(e));
+            return InstallResult.failed(Failure.modrinth("Modrinth database error: " + describeThrowable(e)));
         }
     }
 
@@ -697,7 +669,7 @@ public class Main {
                 ps.setString(2, hook.overrides.toString());
                 ps.executeUpdate();
             }
-            return new InstallResult(true, null);
+            return InstallResult.SUCCESS;
         }
         try (java.sql.PreparedStatement ps = conn.prepareStatement(
                 "UPDATE profiles SET override_hook_pre_launch = ? WHERE path = ?")) {
@@ -705,7 +677,7 @@ public class Main {
             ps.setString(2, profilePath);
             if (ps.executeUpdate() == 0) return profileNotFound(profilePath);
         }
-        return new InstallResult(true, null);
+        return InstallResult.SUCCESS;
     }
 
     private static JsonObject parseModrinthOverrides(String value) throws java.sql.SQLException {
@@ -729,8 +701,7 @@ public class Main {
     }
 
     private static InstallResult profileNotFound(String profilePath) {
-        return new InstallResult(false,
-            "Modrinth instance '" + escapeForErrorDialog(profilePath) + "' not found in database.");
+        return InstallResult.failed(Failure.modrinth("Modrinth instance '" + profilePath + "' not found in database."));
     }
 
     /**
@@ -783,418 +754,58 @@ public class Main {
         return base + ".jar";
     }
 
-    // <compatibility-policy>
-    private static class PrepareDllFolderResult {
-        final boolean folderReady;
-        final boolean defenderExcluded;
-        final boolean defenderExclusionSkipped;
-        final String message;
-
-        PrepareDllFolderResult(boolean folderReady, boolean defenderExcluded, boolean defenderExclusionSkipped, String message) {
-            this.folderReady = folderReady;
-            this.defenderExcluded = defenderExcluded;
-            this.defenderExclusionSkipped = defenderExclusionSkipped;
-            this.message = message;
-        }
-    }
-
     /**
-     * On double-click install: ensure the persistent DLL folder exists and is excluded from Windows Defender.
-     *
-     * This is best-effort and non-fatal: the launcher integration can still be installed even if Defender
-     * exclusion fails (e.g. user cancels UAC, Defender cmdlets unavailable, etc).
+     * On double-click install: ensure the persistent DLL folder exists, and ask to exclude it from Windows Defender.
+     * The launcher integration can still be installed without the exclusion.
      */
-    private static void prepareDllFolderAndDefenderExclusionForInstall(File jarToExclude) {
-        try {
-            PrepareDllFolderResult r = prepareDllFolderAndDefenderExclusion(jarToExclude);
-            if (r == null) {
-                return;
-            }
-
-            if (!r.folderReady || (!r.defenderExcluded && !r.defenderExclusionSkipped)) {
-                // Folder creation failure is unrecoverable for our use-case.
-                if (!r.folderReady) {
-                    showFatalWarningDialogAndExit(r.message != null ? r.message : "Could not create DLL folder");
-                    return;
-                }
-
-                // Defender exclusion failure may be fixable by user action; guide and keep retrying.
-                // If the user explicitly chose to continue without exclusions, do not block here.
-                if (!r.defenderExclusionSkipped) {
-                    File preferredDllDir = getPreferredPersistentDllDir();
-                    guideUserThroughManualDefenderExclusionUntilDone(preferredDllDir, jarToExclude, r.message);
-                }
-            }
-        } catch (Throwable ignored) {
-            // Non-fatal.
-        }
-    }
-
-    /**
-     * If automatic Defender exclusion fails, guide the user through manually adding the exclusion.
-     * This method does not return until the exclusion is detected (or the process is killed).
-     */
-    private static void guideUserThroughManualDefenderExclusionUntilDone(File dllDir, File jarToExclude, String initialDetails) {
-        if (dllDir == null || !isWindows()) {
+    private static void prepareDllFolderAndDefenderExclusionForInstall(File installedJar) {
+        File dllDir = getPreferredPersistentDllDir();
+        if (!dllDir.isDirectory() && !dllDir.mkdirs()) {
+            showFailedWindow(Failure.other("The folder " + dllDir.getAbsolutePath() + " could not be created."));
+            System.exit(1);
             return;
         }
 
-        final String exclusionsKey = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths";
-        final String path = normalizePathForDefenderExclusionCheck(dllDir.getAbsolutePath());
-
-        final String jarCheckPath = (jarToExclude != null)
-            ? normalizePathForDefenderExclusionCheck(jarToExclude.getAbsolutePath())
-            : null;
-
-        // If already excluded, nothing to do.
-        boolean folderOk = isDefenderExclusionPresent(exclusionsKey, path);
-        boolean jarOk = (jarCheckPath == null || jarCheckPath.isEmpty()) || isDefenderExclusionPresent(exclusionsKey, jarCheckPath);
-        if (folderOk && jarOk) {
+        String[] exclusions = defenderExclusions(dllDir, installedJar);
+        if (areDefenderExclusionsPresent(exclusions)) {
             return;
         }
 
-        // Single-UAC policy: we do not run any further automatic attempts here, because
-        // this method can be entered after an automatic attempt already happened.
-        // Manual UI guidance only from here.
-        DefenderExclusionResult lastAttempt = new DefenderExclusionResult(false, initialDetails);
-
-            // Keep prompting until we can detect the exclusions present.
-        while (true) {
-            folderOk = isDefenderExclusionPresent(exclusionsKey, path);
-            jarOk = (jarCheckPath == null || jarCheckPath.isEmpty()) || isDefenderExclusionPresent(exclusionsKey, jarCheckPath);
-            if (folderOk && jarOk) {
-                return;
-            }
-
-            String details = null;
-            if (lastAttempt != null && lastAttempt.details != null && !lastAttempt.details.trim().isEmpty()) {
-                details = lastAttempt.details.trim();
-            } else if (initialDetails != null && !initialDetails.trim().isEmpty()) {
-                details = initialDetails.trim();
-            }
-
-            Integer tpNow = getWindowsDefenderTamperProtectionValue();
-            if (tpNow != null && tpNow.intValue() != 0) {
-                String tpNote = "Defender Tamper Protection appears enabled (value=" + tpNow + ").";
-                if (details == null || details.isEmpty()) {
-                    details = tpNote;
-                } else if (details.toLowerCase().indexOf("tamper protection") < 0) {
-                    details = details + "\n\n" + tpNote;
-                }
-            }
-
-            int action = showManualDefenderExclusionDialogBlocking(path, jarCheckPath, details);
-
-            // -1 = window closed (X) => exit installer
-            // 0 = "I've added it" => proceed (best-effort verify)
-            // 1 = "Open Windows Security" => open and re-check
-            // 2 = "Retry automatic" => intentionally disabled (to avoid additional UAC prompts)
-            // 3 = "Skip (not recommended)" => continue without exclusion (after warning)
-            // 4 = "Exit" => exit installer
-            if (action == -1 || action == 4) {
+        InstallerWindows windows = windows();
+        String folder = exclusions[0];
+        String file = exclusions.length > 1 ? exclusions[1] : null;
+        Answer answer = showDefenderWindow(windows.defender(folder, file));
+        while (answer != Answer.SKIP) {
+            if (answer == Answer.CANCEL) {
                 System.exit(1);
                 return;
             }
 
-            if (action == 1) {
-                openWindowsSecurityExclusionsUi();
-            } else if (action == 2) {
-                // Do not trigger another UAC prompt. Provide a hint instead.
-                lastAttempt = new DefenderExclusionResult(false, "Automatic retry is disabled to avoid multiple UAC prompts. Please add the exclusion manually in Windows Security.");
-            } else if (action == 3) {
-                // User wants to proceed without exclusions.
-                if (confirmSkipDefenderExclusionDialogBlocking()) {
-                    return;
-                }
-            } else if (action == 0) {
-                // Best-effort: try to verify once, but do not block forever if verification isn't possible.
-                folderOk = isDefenderExclusionPresent(exclusionsKey, path);
-                jarOk = (jarCheckPath == null || jarCheckPath.isEmpty()) || isDefenderExclusionPresent(exclusionsKey, jarCheckPath);
-                if (folderOk && jarOk) {
-                    return;
-                }
-                showNonFatalWarningDialog(
-                    "Could not verify the Defender exclusion was added (this can happen on some systems due to permission/policy restrictions).\n\n" +
-                    "If you added the exclusion in Windows Security, you can continue.\n\n" +
-                    "Folder:\n" + dllDir.getAbsolutePath() +
-                    ((jarCheckPath != null && !jarCheckPath.isEmpty()) ? ("\n\nJAR:\n" + jarCheckPath) : "")
-                );
+            // This shows one administrator prompt.
+            String error = addDefenderExclusions(dllDir, installedJar);
+            if (error == null || areDefenderExclusionsPresent(exclusions)) {
                 return;
             }
+            log("[" + PROJECT_NAME + "] The Windows Defender exclusions could not be added: " + error);
 
-            sleep(600);
+            answer = showDefenderWindow(windows.defenderManual(folder, file, Main::openWindowsSecurityExclusionsUi));
+            if (answer == Answer.OK || answer == Answer.NO_WINDOW) {
+                // Windows does not let every user read the exclusions.
+                if (!areDefenderExclusionsPresent(exclusions)) {
+                    windows.defenderUnknown().show();
+                }
+                return;
+            }
         }
     }
 
-    /**
-     * First-time prompt shown before triggering an elevation/UAC request.
-     *
-     * Return values:
-     * 0 = Continue (attempt to add exclusions)
-     * 1 = Exit
-     * 2 = Skip exclusions (not recommended)
-     * -1 = Window closed
-     */
-    private static int showExclusionWillBeAddedDialogBlocking(String folderPath) {
-        return showExclusionWillBeAddedDialogBlocking(folderPath, null);
-    }
-
-    private static int showExclusionWillBeAddedDialogBlocking(String folderPath, String jarPath) {
-        try {
-            applyDarkTheme();
-
-            StringBuilder body = new StringBuilder();
-            body.append("<html><body style='width: 420px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>");
-            body.append("<p style='margin:0 0 10px 0; color: #FFB300; font-size: 15px;'><b>Windows Defender Exclusion Needed</b></p>");
-            body.append("<p style='margin:0 0 10px 0;'>");
-            body.append("This installer needs to add exclusions so Windows Defender does not quarantine the injected DLLs or the installer itself.");
-            body.append("</p>");
-            body.append("<p style='margin:0 0 10px 0; color:#c7ced6; font-size: 12px;'>");
-            body.append("<b>Why?</b> This tool loads a DLL into another process (DLL injection). That behavior is commonly used by malware, so antivirus tools often flag or block it, especially when the DLL is <b>unsigned</b>. ");
-            body.append("The ").append(escapeHtml(PROJECT_NAME)).append(" DLL is not signed as that requires paying Microsoft a yearly subscription for a digital certificate.");
-            body.append("</p>");
-            body.append("<p style='margin:0 0 10px 0; color:#c7ced6;'><b>Folder</b></p>");
-            body.append("<pre style='white-space: pre-wrap; font-family: Consolas, monospace; color: #81D4FA; margin:0 0 10px 0;'>");
-            body.append(escapeHtml(folderPath));
-            body.append("</pre>");
-
-            if (jarPath != null && !jarPath.trim().isEmpty()) {
-                body.append("<p style='margin:0 0 10px 0; color:#c7ced6;'><b>JAR</b></p>");
-                body.append("<pre style='white-space: pre-wrap; font-family: Consolas, monospace; color: #81D4FA; margin:0 0 10px 0;'>");
-                body.append(escapeHtml(jarPath));
-                body.append("</pre>");
+    /** SKIP is only returned once the user has confirmed it. */
+    private static Answer showDefenderWindow(InstallerDialog window) {
+        while (true) {
+            Answer answer = window.show();
+            if (answer != Answer.SKIP || windows().defenderSkip().show() == Answer.OK) {
+                return answer;
             }
-            body.append("<p style='margin:0 0 10px 0; color:#c7ced6; font-size: 12px;'>");
-            body.append("The installer will also add an exclusion for this JAR file (best-effort). If your system blocks file exclusions, excluding the folder is usually sufficient.");
-            body.append("</p>");
-            body.append("<p style='margin:0; color:#9e9e9e; font-size: 11px;'>");
-            body.append("A User Account Control (UAC) prompt may appear to verify and add the exclusion. You must click <b>Yes</b> for the exclusion to be added.");
-            body.append("</p>");
-            body.append("<p style='margin:10px 0 0 0; color:#9e9e9e; font-size: 11px;'>");
-            body.append("If you don't want to create an antivirus exclusion, click <b>Exit</b>. ").append(escapeHtml(PROJECT_NAME)).append(" will not be installed.");
-            body.append("</p>");
-            body.append("</body></html>");
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(body.toString());
-
-            javax.swing.JButton continueBtn = createStyledButton("Continue");
-            javax.swing.JButton skipBtn = createStyledButton("Skip (not recommended)");
-            javax.swing.JButton exitBtn = createStyledButton("Exit");
-
-            Object[] options = new Object[] { continueBtn, skipBtn, exitBtn };
-
-            while (true) {
-                int res = showBlockingOptionDialog(
-                    PROJECT_NAME + " v" + VERSION + " — Defender Exclusion",
-                    msgLabel,
-                    options,
-                    0
-                );
-
-                // closed or Exit
-                if (res == -1 || res == 2) {
-                    return 1;
-                }
-                // Continue
-                if (res == 0) {
-                    return 0;
-                }
-                // Skip (after warning)
-                if (res == 1) {
-                    if (confirmSkipDefenderExclusionDialogBlocking()) {
-                        return 2;
-                    }
-                    // user chose to go back; show the first prompt again
-                    continue;
-                }
-                return 1;
-            }
-        } catch (Throwable ignored) {
-            // If GUI fails, default to continue.
-            return 0;
-        }
-    }
-
-    private static int showManualDefenderExclusionDialogBlocking(String folderPath, String jarPath, String details) {
-        try {
-            applyDarkTheme();
-
-            StringBuilder body = new StringBuilder();
-            body.append("<html><body style='width: 420px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>");
-            body.append("<p style='margin:0 0 10px 0; color: #FFB300; font-size: 15px;'><b>⚠ Action Required</b></p>");
-            body.append("<p style='margin:0 0 10px 0;'>");
-            body.append("Please add this folder (and the installer JAR, if shown) to Windows Defender exclusions, then click <b>I've added it</b>.");
-            body.append("</p>");
-            body.append("<p style='margin:0 0 10px 0; color:#c7ced6; font-size: 12px;'>");
-            body.append("This is required because DLL injection is commonly flagged by antivirus software and the DLLs are unsigned.");
-            body.append("</p>");
-            body.append("<p style='margin:0 0 6px 0; color:#c7ced6;'><b>Folder</b></p>");
-            body.append("<pre style='white-space: pre-wrap; font-family: Consolas, monospace; color: #81D4FA; margin:0 0 10px 0;'>");
-            body.append(escapeHtml(folderPath));
-            body.append("</pre>");
-
-            if (jarPath != null && !jarPath.trim().isEmpty()) {
-                body.append("<p style='margin:0 0 6px 0; color:#c7ced6;'><b>JAR</b></p>");
-                body.append("<pre style='white-space: pre-wrap; font-family: Consolas, monospace; color: #81D4FA; margin:0 0 10px 0;'>");
-                body.append(escapeHtml(jarPath));
-                body.append("</pre>");
-            }
-
-            body.append("<p style='margin:0 0 6px 0; color:#c7ced6;'><b>Steps</b></p>");
-            body.append("<ol style='margin:0 0 10px 18px; padding:0; color:#c7ced6; font-size: 12px;'>");
-            body.append("<li>Open <b>Windows Security</b></li>");
-            body.append("<li>Go to <b>Virus &amp; threat protection</b> → <b>Manage settings</b></li>");
-            body.append("<li>Scroll to <b>Exclusions</b> → <b>Add or remove exclusions</b></li>");
-            body.append("<li>Click <b>Add an exclusion</b> → <b>Folder</b></li>");
-            body.append("<li>Select the folder above</li>");
-            if (jarPath != null && !jarPath.trim().isEmpty()) {
-                body.append("<li>Click <b>Add an exclusion</b> → <b>File</b></li>");
-                body.append("<li>Select the JAR file above</li>");
-            }
-            body.append("</ol>");
-
-            body.append("<p style='margin:0 0 10px 0; color:#9e9e9e; font-size: 11px;'>");
-            body.append("If your PC is managed by an organization, Defender policies may prevent exclusions. In that case, contact your administrator.");
-            body.append("</p>");
-
-            if (details != null && !details.trim().isEmpty()) {
-                body.append("<p style='margin:0 0 6px 0; color:#c7ced6;'><b>Details</b></p>");
-                body.append("<pre style='white-space: pre-wrap; font-family: Segoe UI, sans-serif; color: #9e9e9e; margin:0;'>");
-                body.append(escapeHtml(details));
-                body.append("</pre>");
-            }
-
-            body.append("</body></html>");
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(body.toString());
-
-            javax.swing.JButton doneBtn = createStyledButton("I've added it");
-            javax.swing.JButton openBtn = createStyledButton("Open Windows Security");
-            javax.swing.JButton retryBtn = createStyledButton("Retry automatic");
-            javax.swing.JButton skipBtn = createStyledButton("Skip (not recommended)");
-            javax.swing.JButton exitBtn = createStyledButton("Exit");
-
-            Object[] options = new Object[] { doneBtn, openBtn, retryBtn, skipBtn, exitBtn };
-            // Map: done=0, open=1, retry=2, skip=3, exit=4, closed=-1
-            return showBlockingOptionDialog(
-                PROJECT_NAME + " v" + VERSION + " — Defender Exclusion Required",
-                msgLabel,
-                options,
-                0
-            );
-        } catch (Throwable ignored) {
-            // If GUI fails, fall back to console prompt (blocking).
-            System.out.println("=======================================================");
-            System.out.println("  " + PROJECT_NAME + " - Action Required");
-            System.out.println("=======================================================");
-            System.out.println();
-            System.out.println("Add this folder to Windows Defender exclusions:");
-            System.out.println(folderPath);
-            System.out.println();
-            if (jarPath != null && !jarPath.trim().isEmpty()) {
-                System.out.println("Add this JAR file to Windows Defender exclusions:");
-                System.out.println(jarPath);
-                System.out.println();
-            }
-            if (details != null && !details.trim().isEmpty()) {
-                System.out.println("Details: " + details);
-                System.out.println();
-            }
-            System.out.println("After you've added it, press Enter to continue...");
-            try { System.in.read(); } catch (Exception ignored2) {}
-            return 0;
-        }
-    }
-
-    /**
-     * Second-step warning shown when the user chooses to skip Defender exclusions.
-     *
-     * @return true if the user confirms they want to continue without exclusions.
-     */
-    private static boolean confirmSkipDefenderExclusionDialogBlocking() {
-        try {
-            applyDarkTheme();
-
-            StringBuilder body = new StringBuilder();
-            body.append("<html><body style='width: 420px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>");
-            body.append("<p style='margin:0 0 10px 0; color: #FFB300; font-size: 15px;'><b>Continue without exclusions?</b></p>");
-            body.append("<p style='margin:0 0 10px 0;'>");
-            body.append("If you skip Windows Defender exclusions, Windows may quarantine or block the DLLs or this installer.");
-            body.append("</p>");
-            body.append("<ul style='margin:0 0 10px 18px; padding:0; color:#c7ced6; font-size: 12px;'>");
-            body.append("<li>The injection may fail or stop working later after an update/scan.</li>");
-            body.append("<li>You may need to re-run this installer and add the exclusions to make it work.</li>");
-            body.append("</ul>");
-            body.append("<p style='margin:0; color:#9e9e9e; font-size: 11px;'>");
-            body.append("This is not recommended, but you can continue at your own risk.");
-            body.append("</p>");
-            body.append("</body></html>");
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(body.toString());
-            javax.swing.JButton contBtn = createStyledButton("Continue anyway");
-            javax.swing.JButton backBtn = createStyledButton("Go back");
-
-            int choice = showBlockingOptionDialog(
-                PROJECT_NAME + " v" + VERSION + " — Warning",
-                msgLabel,
-                new Object[] { contBtn, backBtn },
-                1
-            );
-            return choice == 0;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    /**
-     * Show a blocking option dialog that:
-     * - returns the selected option index
-     * - returns -1 when the dialog is closed via the window X
-     */
-    private static int showBlockingOptionDialog(String title, java.awt.Component message, Object[] options, int defaultIndex) {
-        try {
-            javax.swing.JOptionPane pane = new javax.swing.JOptionPane(
-                message,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                null,
-                options,
-                (options != null && options.length > 0 && defaultIndex >= 0 && defaultIndex < options.length) ? options[defaultIndex] : null
-            );
-
-            final javax.swing.JDialog dialog = pane.createDialog(null, title);
-            dialog.setDefaultCloseOperation(javax.swing.JDialog.DISPOSE_ON_CLOSE);
-
-            // If the user clicks X, pane.getValue() will remain unset/null; we treat that as -1.
-            // Hook buttons to set a concrete value.
-            if (options != null) {
-                for (Object opt : options) {
-                    if (opt instanceof javax.swing.JButton) {
-                        final javax.swing.JButton b = (javax.swing.JButton) opt;
-                        b.addActionListener(new java.awt.event.ActionListener() {
-                            public void actionPerformed(java.awt.event.ActionEvent e) {
-                                pane.setValue(b);
-                                dialog.dispose();
-                            }
-                        });
-                    }
-                }
-            }
-
-            dialog.setVisible(true);
-
-            Object val = pane.getValue();
-            if (val == null || options == null) {
-                return -1;
-            }
-            for (int i = 0; i < options.length; i++) {
-                if (options[i] == val) {
-                    return i;
-                }
-            }
-            return -1;
-        } catch (Throwable ignored) {
-            return -1;
         }
     }
 
@@ -1213,246 +824,45 @@ public class Main {
         }
     }
 
-    /**
-     * Best-effort: read Defender Tamper Protection value from registry.
-     * Common values observed: 0 (off) and 5 (on). This is not guaranteed across Windows versions.
-     */
-    private static Integer getWindowsDefenderTamperProtectionValue() {
-        if (!isWindows()) {
-            return null;
-        }
-        try {
-            ExecResult q = execCommandCapture(new String[] {
-                getRegExePath(), "query",
-                "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Features",
-                "/v", "TamperProtection"
-            });
-            if (q.exitCode != 0 || q.output == null) {
-                return null;
-            }
-
-            // Output typically contains: TamperProtection    REG_DWORD    0x5
-            String out = q.output;
-            String lower = out.toLowerCase();
-            int idx = lower.indexOf("0x");
-            if (idx >= 0) {
-                int end = idx + 2;
-                while (end < out.length()) {
-                    char c = out.charAt(end);
-                    boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-                    if (!hex) {
-                        break;
-                    }
-                    end++;
-                }
-                String hex = out.substring(idx + 2, end);
-                if (!hex.isEmpty()) {
-                    return Integer.parseInt(hex, 16);
-                }
-            }
-
-            // Fallback: try to parse the last integer-ish token.
-            String[] tokens = out.trim().split("\\s+");
-            for (int i = tokens.length - 1; i >= 0; i--) {
-                try {
-                    if (tokens[i].startsWith("0x") || tokens[i].startsWith("0X")) {
-                        return Integer.parseInt(tokens[i].substring(2), 16);
-                    }
-                    return Integer.parseInt(tokens[i]);
-                } catch (Exception ignored) {
-                    // keep scanning
-                }
-            }
-            return null;
-        } catch (Throwable ignored) {
-            return null;
-        }
+    // <compatibility-policy>
+    /** The folder, then the JAR. */
+    private static String[] defenderExclusions(File dllDir, File installedJar) {
+        return new String[] {
+            normalizePathForDefenderExclusionCheck(dllDir.getAbsolutePath()),
+            normalizePathForDefenderExclusionCheck(installedJar.getAbsolutePath())
+        };
     }
 
-    private static void showFatalWarningDialogAndExit(String warning) {
-        try {
-            applyDarkTheme();
-
-            String message =
-                "<html><body style='width: 380px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 10px 0; color: #EF5350; font-size: 15px;'><b>✗ Setup Failed</b></p>" +
-                "<p style='margin:0 0 10px 0;'>" +
-                "This installer must create and whitelist the DLL folder before continuing." +
-                "</p>" +
-                "<pre style='white-space: pre-wrap; font-family: Segoe UI, sans-serif; color: #c7ced6; margin:0;'>" +
-                escapeHtml(warning) +
-                "</pre>" +
-                "<p style='margin:10px 0 0 0; color:#9e9e9e; font-size: 11px;'>" +
-                "If you cancelled the UAC prompt, run this JAR again and click Yes." +
-                "</p>" +
-                "</body></html>";
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-            javax.swing.JButton okButton = createStyledButton("Exit");
-            okButton.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(okButton);
-                    if (w != null) w.dispose();
-                }
-            });
-
-            javax.swing.JOptionPane.showOptionDialog(
-                null,
-                msgLabel,
-                PROJECT_NAME + " v" + VERSION + " — Setup Failed",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                new Object[]{ okButton },
-                okButton
-            );
-        } catch (Throwable ignored) {
-            // If GUI fails, print to console
-            System.out.println("=======================================================");
-            System.out.println("  " + PROJECT_NAME + " - Setup Failed");
-            System.out.println("=======================================================");
-            System.out.println();
-            if (warning != null && !warning.trim().isEmpty()) {
-                System.out.println(warning);
-                System.out.println();
+    private static boolean areDefenderExclusionsPresent(String[] exclusions) {
+        for (String path : exclusions) {
+            if (!isDefenderExclusionPresent("HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths", path)) {
+                return false;
             }
         }
-
-        // Prevent installing launcher integration when setup prerequisites are missing.
-        try {
-            System.exit(1);
-        } catch (Throwable ignored) {
-            // ignore
-        }
-    }
-
-    private static PrepareDllFolderResult prepareDllFolderAndDefenderExclusion(File jarToExclude) {
-        File preferredDllDir = getPreferredPersistentDllDir();
-        boolean folderReady = false;
-        try {
-            folderReady = (preferredDllDir.exists() && preferredDllDir.isDirectory()) || preferredDllDir.mkdirs();
-        } catch (Throwable ignored) {
-            folderReady = false;
-        }
-
-        boolean defenderExcluded = false;
-        StringBuilder msg = new StringBuilder();
-
-        if (!folderReady) {
-            msg.append("Could not create DLL folder:\n\n");
-            msg.append(preferredDllDir.getAbsolutePath());
-            msg.append("\n\nThe install will continue, but DLL extraction/injection may fail.");
-            return new PrepareDllFolderResult(false, false, false, msg.toString());
-        }
-
-        if (!isWindows()) {
-            return new PrepareDllFolderResult(true, true, false, null);
-        }
-
-        // Single-UAC policy:
-        // 1) First try non-elevated detection (fast). This avoids prompting when we can already tell.
-        // 2) If not detected, ask user consent and then run ONE elevated helper (UAC once) that both
-        //    checks via Get-MpPreference and adds the exclusion if needed.
-        final String exclusionsKey = "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths";
-        final String jarCheckPath = (jarToExclude != null)
-            ? normalizePathForDefenderExclusionCheck(jarToExclude.getAbsolutePath())
-            : null;
-
-        defenderExcluded = isDefenderExclusionPresent(exclusionsKey, preferredDllDir.getAbsolutePath());
-        boolean folderExcluded = defenderExcluded;
-        boolean jarExcluded = (jarCheckPath == null || jarCheckPath.isEmpty()) || isDefenderExclusionPresent(exclusionsKey, jarCheckPath);
-        defenderExcluded = folderExcluded && jarExcluded;
-        String ensureDetails = null;
-
-        if (!defenderExcluded) {
-            int consent = showExclusionWillBeAddedDialogBlocking(
-                normalizePathForDefenderExclusionCheck(preferredDllDir.getAbsolutePath()),
-                jarCheckPath
-            );
-            if (consent == 2) {
-                // User explicitly chose to continue without exclusions.
-                return new PrepareDllFolderResult(true, false, true, "User chose to continue without Defender exclusions");
-            }
-            if (consent != 0) {
-                System.exit(1);
-                return new PrepareDllFolderResult(true, false, false, "User declined Defender exclusion");
-            }
-
-            DefenderExclusionResult ensured = ensureDefenderExclusionWithSingleUac(preferredDllDir, jarToExclude);
-            if (ensured != null && ensured.success) {
-                defenderExcluded = true;
-            } else {
-                ensureDetails = ensured != null ? ensured.details : "Failed to ensure Defender exclusion";
-            }
-        }
-        if (!defenderExcluded) {
-            msg.append("DLL folder created, but Windows Defender exclusion is not set yet.\n\n");
-            msg.append("Folder:\n");
-            msg.append(preferredDllDir.getAbsolutePath());
-
-            if (jarCheckPath != null && !jarCheckPath.isEmpty()) {
-                msg.append("\n\nJAR:\n");
-                msg.append(jarCheckPath);
-            }
-
-            if (ensureDetails != null && !ensureDetails.trim().isEmpty()) {
-                msg.append("\n\nDetails:\n");
-                msg.append(ensureDetails.trim());
-            }
-
-            Integer tp = getWindowsDefenderTamperProtectionValue();
-            if (tp != null && tp.intValue() != 0) {
-                msg.append("\n\nNote: Defender Tamper Protection appears to be enabled (value=");
-                msg.append(tp);
-                msg.append("). Programmatic exclusion changes may be blocked; manual UI may be required.");
-            }
-
-            return new PrepareDllFolderResult(true, false, false, msg.toString());
-        }
-
-        return new PrepareDllFolderResult(true, true, false, null);
+        return true;
     }
 
     /**
-     * Ensure the Defender exclusion using exactly one UAC prompt by spawning an elevated helper
-     * instance of this JAR. The helper runs Get-MpPreference (admin) and adds the exclusion if needed.
+     * Ensure the Defender exclusions using exactly one UAC prompt by spawning an elevated helper
+     * instance of this JAR. The helper runs Get-MpPreference (admin) and adds what is missing.
+     * Returns null, or why it did not work.
      */
-    private static DefenderExclusionResult ensureDefenderExclusionWithSingleUac(File dir, File jarToExclude) {
-        if (dir == null) {
-            return new DefenderExclusionResult(false, "No directory provided");
-        }
-        if (!isWindows()) {
-            return new DefenderExclusionResult(true, null);
-        }
-
+    private static String addDefenderExclusions(File dllDir, File installedJar) {
         try {
-            String jarPath = getJarPath();
-            String target = dir.getAbsolutePath();
-            String selfJar = (jarToExclude != null) ? jarToExclude.getAbsolutePath() : "";
-
             File outFile = File.createTempFile("easyinject-defender-ensure-", ".txt");
             outFile.deleteOnExit();
 
-            String javaw = getJavawExePath();
-            if (javaw == null || javaw.trim().isEmpty()) {
-                return new DefenderExclusionResult(false, "javaw.exe not found");
-            }
-
             String params =
-                "-jar \"" + jarPath + "\" " +
-                DEFENDER_ELEVATED_ENSURE_ARG + " \"" + target + "\" ";
+                "-jar \"" + getJarPath() + "\" " +
+                DEFENDER_ELEVATED_ENSURE_ARG + " \"" + dllDir.getAbsolutePath() + "\" " +
+                DEFENDER_ELEVATED_SELFJAR_ARG + " \"" + installedJar.getAbsolutePath() + "\" " +
+                DEFENDER_ELEVATED_OUT_ARG + " \"" + outFile.getAbsolutePath() + "\"";
 
-            if (selfJar != null && !selfJar.trim().isEmpty()) {
-                params += DEFENDER_ELEVATED_SELFJAR_ARG + " \"" + selfJar + "\" ";
-            }
-
-            params += DEFENDER_ELEVATED_OUT_ARG + " \"" + outFile.getAbsolutePath() + "\"";
-
-            ExecResult elevated = execElevatedAndWait(javaw, params, 120_000);
+            ExecResult elevated = execElevatedAndWait(getJavawExePath(), params, 120_000);
             String out = safeReadSmallTextFile(outFile);
 
             if (elevated.exitCode == 0) {
-                return new DefenderExclusionResult(true, null);
+                return null;
             }
 
             String details = "Elevated ensure failed";
@@ -1462,58 +872,27 @@ public class Main {
             if (out != null && !out.trim().isEmpty()) {
                 details = details + ": " + out.trim();
             }
-            return new DefenderExclusionResult(false, details);
+            return details;
         } catch (Throwable t) {
-            return new DefenderExclusionResult(false, t.getClass().getName() + ": " + t.getMessage());
+            return t.getClass().getName() + ": " + t.getMessage();
         }
     }
 
     // </compatibility-policy>
     // <reduced-policy>
 //|    /** Reduced policy: exclude only the exact persistent DLL directory. */
-//|    private static void prepareDllFolderAndDefenderExclusionForInstall(File ignoredInstaller) {
-//|        File dllDir = getPreferredPersistentDllDir();
-//|        if (dllDir == null || (!dllDir.isDirectory() && !dllDir.mkdirs())) {
-//|            showErrorDialog("Could not create DLL folder:\n" + (dllDir != null ? dllDir.getAbsolutePath() : "(unknown)"));
-//|            System.exit(1);
-//|            return;
-//|        }
+//|    private static String[] defenderExclusions(File dllDir, File ignoredInstaller) {
+//|        return new String[] { normalizeReducedDefenderPath(dllDir.getAbsolutePath()) };
+//|    }
 //|
-//|        String wanted = normalizeReducedDefenderPath(dllDir.getAbsolutePath());
-//|        if (isReducedDefenderExclusionPresent(wanted)) {
-//|            return;
-//|        }
+//|    private static boolean areDefenderExclusionsPresent(String[] exclusions) {
+//|        return isReducedDefenderExclusionPresent(exclusions[0]);
+//|    }
 //|
-//|        int consent = javax.swing.JOptionPane.showConfirmDialog(
-//|            null,
-//|            "Windows Defender may quarantine the injected DLLs.\n\n"
-//|                + "With your approval, this installer will add only this DLL directory as an exclusion:\n"
-//|                + wanted + "\n\nA Windows UAC prompt will appear. Continue?",
-//|            PROJECT_NAME + " v" + VERSION + " — Defender Exclusion",
-//|            javax.swing.JOptionPane.YES_NO_CANCEL_OPTION,
-//|            javax.swing.JOptionPane.WARNING_MESSAGE);
-//|        if (consent == javax.swing.JOptionPane.CANCEL_OPTION || consent == javax.swing.JOptionPane.CLOSED_OPTION) {
-//|            System.exit(1);
-//|            return;
-//|        }
-//|        if (consent == javax.swing.JOptionPane.NO_OPTION) {
-//|            return;
-//|        }
-//|
+//|    /** Returns null, or why it did not work. */
+//|    private static String addDefenderExclusions(File dllDir, File ignoredInstaller) {
 //|        ReducedExecResult result = ensureReducedDefenderExclusionWithSingleUac(dllDir);
-//|        if (!result.success) {
-//|            int proceed = javax.swing.JOptionPane.showConfirmDialog(
-//|                null,
-//|                "Could not add or verify the Defender exclusion.\n\n"
-//|                    + "You can add this folder manually in Windows Security:\n" + wanted
-//|                    + "\n\nDetails: " + result.output + "\n\nContinue installation without the exclusion?",
-//|                PROJECT_NAME + " — Defender Exclusion Failed",
-//|                javax.swing.JOptionPane.YES_NO_OPTION,
-//|                javax.swing.JOptionPane.WARNING_MESSAGE);
-//|            if (proceed != javax.swing.JOptionPane.YES_OPTION) {
-//|                System.exit(1);
-//|            }
-//|        }
+//|        return result.success ? null : result.output;
 //|    }
 //|
 //|    private static ReducedExecResult ensureReducedDefenderExclusionWithSingleUac(File dllDir) {
@@ -2040,30 +1419,6 @@ public class Main {
 //|        } catch (Throwable ignored) {
 //|        }
 //|    }
-//|
-//|    private static int showBlockingOptionDialog(String title, java.awt.Component message, Object[] options, int defaultIndex) {
-//|        try {
-//|            javax.swing.JOptionPane pane = new javax.swing.JOptionPane(message,
-//|                javax.swing.JOptionPane.PLAIN_MESSAGE, javax.swing.JOptionPane.DEFAULT_OPTION,
-//|                null, options, options != null && defaultIndex >= 0 && defaultIndex < options.length ? options[defaultIndex] : null);
-//|            final javax.swing.JDialog dialog = pane.createDialog(null, title);
-//|            dialog.setDefaultCloseOperation(javax.swing.JDialog.DISPOSE_ON_CLOSE);
-//|            if (options != null) {
-//|                for (Object option : options) {
-//|                    if (option instanceof javax.swing.JButton) {
-//|                        final javax.swing.JButton button = (javax.swing.JButton) option;
-//|                        button.addActionListener(e -> { pane.setValue(button); dialog.dispose(); });
-//|                    }
-//|                }
-//|            }
-//|            dialog.setVisible(true);
-//|            Object selected = pane.getValue();
-//|            if (selected == null || options == null) return -1;
-//|            for (int i = 0; i < options.length; i++) if (options[i] == selected) return i;
-//|        } catch (Throwable ignored) {
-//|        }
-//|        return -1;
-//|    }
 //|    // </reduced-policy>
 
     private static boolean isWindows() {
@@ -2152,16 +1507,6 @@ public class Main {
     }
 
     // <compatibility-policy>
-    private static class DefenderExclusionResult {
-        final boolean success;
-        final String details;
-
-        DefenderExclusionResult(boolean success, String details) {
-            this.success = success;
-            this.details = details;
-        }
-    }
-
     private static String getPowerShellExePath() {
         String root = null;
         try {
@@ -2668,63 +2013,24 @@ public class Main {
 //|    }
 //|    // </reduced-policy>
 
-    private static void showNonFatalWarningDialog(String warning) {
-        try {
-            applyDarkTheme();
-            String message =
-                "<html><body style='width: 360px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 10px 0; color: #FFB300; font-size: 15px;'><b>⚠ Setup Warning</b></p>" +
-                "<pre style='white-space: pre-wrap; font-family: Segoe UI, sans-serif; color: #c7ced6; margin:0;'>" +
-                escapeHtml(warning) +
-                "</pre>" +
-                "</body></html>";
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-            javax.swing.JButton okButton = createStyledButton("OK");
-            okButton.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(okButton);
-                    if (w != null) w.dispose();
-                }
-            });
-
-            javax.swing.JOptionPane.showOptionDialog(
-                null,
-                msgLabel,
-                PROJECT_NAME + " v" + VERSION + " — Warning",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                new Object[]{ okButton },
-                okButton
-            );
-        } catch (Throwable ignored) {
-            // Best effort; do not block install.
-        }
-    }
-
-    private static String escapeHtml(String s) {
-        if (s == null) {
-            return "";
-        }
-        return s
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("'", "&#39;");
-    }
-
     /**
      * Result of attempting to install the PreLaunchCommand.
      */
     private static class InstallResult {
-        boolean success;
-        String error;
-        
-        InstallResult(boolean success, String error) {
+        static final InstallResult SUCCESS = new InstallResult(true, null);
+        static final InstallResult CANCELLED = new InstallResult(false, null);
+
+        final boolean success;
+        /** Null if the user cancelled. */
+        final Failure failure;
+
+        private InstallResult(boolean success, Failure failure) {
             this.success = success;
-            this.error = error;
+            this.failure = failure;
+        }
+
+        static InstallResult failed(Failure failure) {
+            return new InstallResult(false, failure);
         }
     }
 
@@ -2743,10 +2049,10 @@ public class Main {
             List<String> updated = InstanceCfg.update(lines, command);
             ConfigFile.writeLines(instanceCfg.toPath(), updated);
 
-            return new InstallResult(true, null);
+            return InstallResult.SUCCESS;
             
         } catch (Exception e) {
-            return new InstallResult(false, e.getMessage());
+            return InstallResult.failed(Failure.of(e, instanceCfg));
         }
     }
 
@@ -2757,15 +2063,14 @@ public class Main {
     private static InstallResult installPreLaunchCommandJson(File instanceJson, String command) {
         try {
             InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            boolean installing = !command.isEmpty();
-            if (!AtLauncherSupport.ensureClosedInteractive(installing ? "Install" : "Uninstall"))
-                return new InstallResult(false, (installing ? "Installation" : "Uninstall") + " cancelled by user.");
+            if (!AtLauncherSupport.ensureClosedInteractive(windows(), !command.isEmpty()))
+                return InstallResult.CANCELLED;
             // Closing a launcher may flush its settings. Preserve those final changes.
             JsonObject root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
             ConfigFile.write(instanceJson.toPath(), InstanceJson.update(root, command));
-            return new InstallResult(true, null);
+            return InstallResult.SUCCESS;
         } catch (Exception e) {
-            return new InstallResult(false, e.getMessage());
+            return InstallResult.failed(Failure.of(e, instanceJson));
         }
     }
 
@@ -2793,7 +2098,7 @@ public class Main {
                 }
 
                 if (stillRunning.isEmpty()) {
-                    return new InstallResult(true, null);
+                    return InstallResult.SUCCESS;
                 }
 
                 Thread.sleep(200);
@@ -2810,16 +2115,21 @@ public class Main {
             }
 
             if (!stillRunning.isEmpty()) {
-                return new InstallResult(false, "Please close launcher processes before updating pre-launch command: " + String.join(", ", stillRunning));
+                return InstallResult.failed(Failure.launcherStillOpen(launcherNames(stillRunning)));
             }
 
-            return new InstallResult(true, null);
+            return InstallResult.SUCCESS;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return new InstallResult(false, "Interrupted while closing launcher processes.");
+            return InstallResult.failed(Failure.other("Interrupted while closing launcher processes."));
         } catch (Exception e) {
-            return new InstallResult(false, "Failed to close launcher processes: " + e.getMessage());
+            return InstallResult.failed(Failure.other("Failed to close launcher processes: " + e.getMessage()));
         }
+    }
+
+    static String launcherNames(List<String> imageNames) {
+        return imageNames.stream().map(name -> name.equals("multimc.exe") ? "MultiMC" : "Prism Launcher")
+            .collect(Collectors.joining(" and "));
     }
 
     /**
@@ -2991,428 +2301,6 @@ public class Main {
         return value.toString();
     }
 
-    /**
-     * Show success dialog after installation with an undo option.
-     */
-    private static void showSuccessDialog(String jarFilename, final File instanceCfg, File instanceDir) {
-        boolean isAtLauncher = instanceCfg.getName().toLowerCase().endsWith(".json");
-        showSuccessDialogImpl(jarFilename, instanceDir, () -> uninstallStandard(instanceCfg), isAtLauncher ? ""
-            : "\nIf Prism Launcher or MultiMC is open, it is closed now and reopened when you close the installer.");
-    }
-
-    private static void showSuccessDialog(String jarFilename, final ModrinthInstance modrinth, File instanceDir) {
-        showSuccessDialogImpl(jarFilename, instanceDir, () -> clearModrinthPreLaunchHook(modrinth), "");
-    }
-
-    private static InstallResult uninstallStandard(File instanceCfg) {
-        if (instanceCfg.getName().toLowerCase().endsWith(".json")) {
-            return installPreLaunchCommandJson(instanceCfg, "");
-        }
-        return installPreLaunchCommand(instanceCfg, "");
-    }
-
-    private static void showSuccessDialogImpl(String jarFilename, File instanceDir, final java.util.function.Supplier<InstallResult> uninstaller,
-                                              final String uninstallNote) {
-        try {
-            applyDarkTheme();
-
-            final java.awt.Color bg = new java.awt.Color(43, 43, 43);
-
-            // Derive instance info
-            String instanceName = (instanceDir != null) ? instanceDir.getName() : "Unknown";
-            String instancePath = (instanceDir != null) ? instanceDir.getAbsolutePath() : "Unknown";
-
-            // Create main content panel
-            javax.swing.JPanel panel = new javax.swing.JPanel();
-            panel.setOpaque(true);
-            panel.setBackground(bg);
-            panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
-            panel.setBorder(javax.swing.BorderFactory.createEmptyBorder(4, 4, 4, 4));
-            
-            // Header panel with Title and Uninstall button
-            javax.swing.JPanel headerPanel = new javax.swing.JPanel(new java.awt.BorderLayout());
-            headerPanel.setOpaque(true);
-            headerPanel.setBackground(bg);
-            headerPanel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-            
-            // Title Label with icon (avoids missing-glyph boxes on some systems)
-            javax.swing.JLabel titleLabel = new javax.swing.JLabel("Installed Successfully!");
-            titleLabel.setIcon(createSuccessStatusIcon());
-            titleLabel.setIconTextGap(8);
-            titleLabel.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 16));
-            titleLabel.setForeground(new java.awt.Color(76, 175, 80)); // #4CAF50
-            headerPanel.add(titleLabel, java.awt.BorderLayout.CENTER);
-
-            // Uninstall Button
-            javax.swing.JButton uninstallBtn = createStyledButton("Uninstall");
-            // Adjust button style for header (smaller padding)
-            uninstallBtn.setBorder(javax.swing.BorderFactory.createEmptyBorder(4, 12, 4, 12));
-            uninstallBtn.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 11));
-            
-            uninstallBtn.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    // Confirmation dialog
-                    int choice = javax.swing.JOptionPane.showConfirmDialog(
-                        javax.swing.SwingUtilities.getWindowAncestor(uninstallBtn),
-                        "Are you sure you want to undo the installation?\nThis will remove the launcher integration." + uninstallNote,
-                        "Confirm Uninstall",
-                        javax.swing.JOptionPane.YES_NO_OPTION,
-                        javax.swing.JOptionPane.WARNING_MESSAGE
-                    );
-                    
-                    if (choice != javax.swing.JOptionPane.YES_OPTION) {
-                        return;
-                    }
-
-                    InstallResult result = uninstaller.get();
-                    if (result.success) {
-                        ((javax.swing.JButton)e.getSource()).setText("Uninstalled");
-                        ((javax.swing.JButton)e.getSource()).setEnabled(false);
-                        titleLabel.setIcon(null);
-                        titleLabel.setText("Uninstalled!");
-                        titleLabel.setForeground(new java.awt.Color(224, 224, 224));
-                    } else {
-                        ((javax.swing.JButton)e.getSource()).setText("Error");
-                        javax.swing.JOptionPane.showMessageDialog(
-                            javax.swing.SwingUtilities.getWindowAncestor(uninstallBtn), 
-                            "Failed: " + result.error, 
-                            "Error", 
-                            javax.swing.JOptionPane.ERROR_MESSAGE
-                        );
-                    }
-                }
-            });
-            headerPanel.add(uninstallBtn, java.awt.BorderLayout.EAST);
-            
-            panel.add(headerPanel);
-            panel.add(javax.swing.Box.createVerticalStrut(10));
-
-            String message = 
-                "<html><body style='font-family: Segoe UI, sans-serif; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 8px 0;'>" + PROJECT_NAME + " has been configured for this instance.</p>" +
-                "<table style='margin:0 0 10px 0; color: #d9d9d9; font-size: 12px;'>" +
-                "<tr><td style='padding:2px 10px 2px 0; color: #c7ced6;'>Instance</td><td style='color:#81D4FA;'><b>" + instanceName + "</b></td></tr>" +
-                "<tr><td style='padding:2px 10px 2px 0; color: #c7ced6;'>Path</td><td style='color: #c7ced6; font-size: 11px;'>" + instancePath + "</td></tr>" +
-                "</table>" +
-                "<p style='margin:0; color: #c7ced6; font-size: 11px;'>You can now launch Minecraft from your launcher.</p>" +
-                "</body></html>";
-            
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-            msgLabel.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
-            panel.add(msgLabel);
-            
-            // Create styled OK button
-            javax.swing.JButton okButton = createStyledButton("OK");
-
-            // Use a custom dialog instead of JOptionPane to avoid Windows L&F ghosting artifacts
-            // (stale text being left behind in the bottom-right).
-            final javax.swing.JDialog dialog = new javax.swing.JDialog((java.awt.Frame) null, PROJECT_NAME + " v" + VERSION + " — Installed", true);
-            dialog.setDefaultCloseOperation(javax.swing.WindowConstants.DISPOSE_ON_CLOSE);
-            dialog.setResizable(false);
-            try {
-                javax.swing.RepaintManager.currentManager(dialog).setDoubleBufferingEnabled(true);
-            } catch (Throwable ignored) {
-                // ignore
-            }
-
-            // Paint full background every repaint to prevent hover/partial repaint artifacts.
-            javax.swing.JPanel root = new javax.swing.JPanel(new java.awt.BorderLayout(0, 10)) {
-                @Override
-                protected void paintComponent(java.awt.Graphics g) {
-                    g.setColor(bg);
-                    g.fillRect(0, 0, getWidth(), getHeight());
-                    super.paintComponent(g);
-                }
-            };
-            // Keep the root panel opaque to avoid hover/unhover ghosting on some Windows L&Fs.
-            root.setOpaque(true);
-            root.setBackground(bg);
-            root.setDoubleBuffered(true);
-            root.setBorder(javax.swing.BorderFactory.createEmptyBorder(12, 12, 12, 12));
-            root.setPreferredSize(new java.awt.Dimension(560, 240));
-
-            root.add(panel, java.awt.BorderLayout.CENTER);
-
-            javax.swing.JPanel buttons = new javax.swing.JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.CENTER, 0, 0));
-            buttons.setOpaque(true);
-            buttons.setBackground(bg);
-            buttons.add(okButton);
-            root.add(buttons, java.awt.BorderLayout.SOUTH);
-
-            okButton.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    dialog.dispose();
-                }
-            });
-
-            dialog.setContentPane(root);
-            dialog.pack();
-            dialog.setMinimumSize(new java.awt.Dimension(560, 240));
-            dialog.setLocationRelativeTo(null);
-            dialog.setVisible(true);
-
-            restartSavedLaunchersAfterConfirmation();
-        } catch (Exception e) {
-            // If GUI fails, print to console
-            System.out.println("=======================================================");
-            System.out.println("  " + PROJECT_NAME + " - Installed Successfully!");
-            System.out.println("=======================================================");
-            System.out.println();
-            System.out.println("PreLaunchCommand has been configured.");
-            System.out.println("You can now launch Minecraft from your launcher.");
-            restartSavedLaunchersAfterConfirmation();
-        }
-    }
-
-    /**
-     * Show error dialog when installation fails.
-     */
-    private static void showErrorDialog(String error) {
-        try {
-            applyDarkTheme();
-
-            String message = 
-                "<html><body style='width: 320px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 10px 0; color: #EF5350; font-size: 15px;'><b>✗ Installation Failed</b></p>" +
-                "<p style='margin:0 0 8px 0;'>Could not modify instance config:</p>" +
-                "<p style='margin:0; color: #9e9e9e;'>" + error + "</p>" +
-                "</body></html>";
-            
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-            
-            // Create styled OK button
-            javax.swing.JButton okButton = createStyledButton("OK");
-            okButton.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(okButton);
-                    if (w != null) w.dispose();
-                }
-            });
-
-            javax.swing.JOptionPane.showOptionDialog(
-                null,
-                msgLabel,
-                PROJECT_NAME + " v" + VERSION + " — Error",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                new Object[]{ okButton },
-                okButton
-            );
-
-            restartSavedLaunchersAfterConfirmation();
-        } catch (Exception e) {
-            // If GUI fails, print to console
-            System.out.println("=======================================================");
-            System.out.println("  " + PROJECT_NAME + " - Installation Failed");
-            System.out.println("=======================================================");
-            System.out.println();
-            System.out.println("Error: " + error);
-            restartSavedLaunchersAfterConfirmation();
-        }
-    }
-
-    /**
-     * Create a styled button for dialogs with rounded corners and custom painting.
-     */
-    private static javax.swing.JButton createStyledButton(String text) {
-        javax.swing.JButton btn = new javax.swing.JButton(text) {
-            @Override
-            protected void paintComponent(java.awt.Graphics g) {
-                java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
-                g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
-
-                // Clear full bounds first (prevents hover repaint trails/ghosting on some Windows L&Fs).
-                java.awt.Color clear = null;
-                try {
-                    java.awt.Container p = getParent();
-                    if (p != null) {
-                        clear = p.getBackground();
-                    }
-                } catch (Throwable ignored) {
-                    clear = null;
-                }
-                if (clear == null) {
-                    clear = new java.awt.Color(43, 43, 43);
-                }
-                g2.setColor(clear);
-                g2.fillRect(0, 0, getWidth(), getHeight());
-                
-                // Determine background color based on state
-                java.awt.Color bgColor;
-                if (getModel().isPressed()) {
-                    bgColor = new java.awt.Color(40, 40, 40);
-                } else if (getModel().isRollover()) {
-                    bgColor = new java.awt.Color(80, 80, 80);
-                } else {
-                    bgColor = new java.awt.Color(60, 60, 60);
-                }
-                
-                // Fill rounded background slightly inset to prevent edge clipping on scaled displays
-                int x = 1;
-                int y = 1;
-                int w = Math.max(0, getWidth() - 2);
-                int h = Math.max(0, getHeight() - 2);
-                int arc = 10;
-
-                g2.setColor(bgColor);
-                g2.fillRoundRect(x, y, w, h, arc, arc);
-                
-                // Draw rounded border
-                g2.setColor(new java.awt.Color(100, 100, 100));
-                if (w > 1 && h > 1) {
-                    g2.drawRoundRect(x, y, w - 1, h - 1, arc, arc);
-                }
-
-                // Paint text and icon over the custom background using the same AA-enabled Graphics.
-                super.paintComponent(g2);
-                g2.dispose();
-            }
-        };
-        
-        btn.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, 12));
-        btn.setForeground(new java.awt.Color(224, 224, 224));
-        btn.setCursor(new java.awt.Cursor(java.awt.Cursor.HAND_CURSOR));
-        
-        // Remove default look and feel painting
-        btn.setContentAreaFilled(false);
-        btn.setFocusPainted(false);
-        btn.setBorderPainted(false);
-        // Keep the button non-opaque so Swing doesn't fill a square background behind our rounded paint.
-        btn.setOpaque(false);
-        btn.setRolloverEnabled(true);
-        btn.setDoubleBuffered(true);
-        
-        // Add padding (top, left, bottom, right)
-        btn.setBorder(javax.swing.BorderFactory.createEmptyBorder(8, 20, 8, 20));
-
-        // Force repaints of the parent region on rollover/press changes.
-        // This eliminates occasional 1px hover trails on Windows when leaving the button.
-        btn.getModel().addChangeListener(new javax.swing.event.ChangeListener() {
-            @Override
-            public void stateChanged(javax.swing.event.ChangeEvent e) {
-                btn.repaint();
-                java.awt.Container p = btn.getParent();
-                if (p != null) {
-                    int pad = 2;
-                    p.repaint(btn.getX() - pad, btn.getY() - pad, btn.getWidth() + pad * 2, btn.getHeight() + pad * 2);
-                }
-            }
-        });
-        
-        return btn;
-    }
-
-    /**
-     * Create a small vector icon for success state (green circle + white check).
-     */
-    private static javax.swing.Icon createSuccessStatusIcon() {
-        return new javax.swing.Icon() {
-            private final int size = 16;
-
-            @Override
-            public void paintIcon(java.awt.Component c, java.awt.Graphics g, int x, int y) {
-                java.awt.Graphics2D g2 = (java.awt.Graphics2D) g.create();
-                g2.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
-
-                // Green circle background
-                g2.setColor(new java.awt.Color(76, 175, 80));
-                g2.fillOval(x, y, size, size);
-
-                // White check mark
-                g2.setColor(java.awt.Color.WHITE);
-                g2.setStroke(new java.awt.BasicStroke(2.0f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND));
-                java.awt.geom.Path2D.Float check = new java.awt.geom.Path2D.Float();
-                check.moveTo(x + 4, y + 8);
-                check.lineTo(x + 7, y + 11);
-                check.lineTo(x + 12, y + 5);
-                g2.draw(check);
-
-                g2.dispose();
-            }
-
-            @Override
-            public int getIconWidth() {
-                return size;
-            }
-
-            @Override
-            public int getIconHeight() {
-                return size;
-            }
-        };
-    }
-
-    /**
-     * Show warning when instance.cfg is not found.
-     */
-    private static void showNoInstanceCfgWarning(String prelaunchCommand) {
-        try {
-            applyDarkTheme();
-
-            String message = 
-                "<html><body style='width: 360px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 10px 0; color: #FFA726; font-size: 15px;'><b>⚠ Setup Required</b></p>" +
-                "<p style='margin:0 0 10px 0;'>To install " + PROJECT_NAME + ", follow these steps:</p>" +
-                "<ol style='margin:0 0 0 0; padding-left: 20px; color: #ccc;'>" +
-                "<li style='margin-bottom: 3px;'>Open your instance folder:" +
-                "<ul style='margin-top:4px; margin-bottom: 0px; margin-left: 20px; color: #aaa; font-size: 11px;'>" +
-                "<li><b style='color:#4CAF50;'>MultiMC:</b> Right-click instance → Instance Folder</li>" +
-                "<li><b style='color:#42A5F5;'>Prism:</b> Right-click instance → Folder</li>" +
-                "<li><b style='color:#00BCD4;'>Modrinth App:</b> Click the ⋮ button on the instance → Open folder</li>" +
-                "<li><b style='color:#FF7043;'>ATLauncher:</b> Right-click instance → Open Folder</li>" +
-                "<li><b style='color:#9575CD;'>Other launchers:</b> Not currently supported</li>" +
-                "</ul>" +
-                "</li>" +
-                "<li style='margin-bottom: 3px;'>Drop this JAR file into that folder.</li>" +
-                "<li>Double-click the JAR in that folder to install.</li>" +
-                "</ol>" +
-                "</body></html>";
-            
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-            
-            // Show dialog
-            // Create styled OK button
-            javax.swing.JButton okButton = createStyledButton("OK");
-            okButton.addActionListener(new java.awt.event.ActionListener() {
-                public void actionPerformed(java.awt.event.ActionEvent e) {
-                    java.awt.Window w = javax.swing.SwingUtilities.getWindowAncestor(okButton);
-                    if (w != null) w.dispose();
-                }
-            });
-
-            // Show dialog with custom button
-            javax.swing.JOptionPane.showOptionDialog(
-                null,
-                msgLabel,
-                PROJECT_NAME + " v" + VERSION + " — Setup Required",
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                null,
-                new Object[]{ okButton },
-                okButton
-            );
-        } catch (Exception e) {
-            // If GUI fails, print to console and wait for input
-            String consoleMsg = 
-                "=======================================================\n" +
-                "  " + PROJECT_NAME + " v" + VERSION + "\n" +
-                "=======================================================\n\n" +
-                "To install, follow these steps:\n\n" +
-                "1. Open your instance folder:\n" +
-                "   - MultiMC: Right-click instance -> Instance Folder\n" +
-                "   - Prism: Right-click instance -> Folder\n" +
-                "   - Modrinth App: Click the ⋮ button on the instance -> Open folder\n" +
-                "   - ATLauncher: Right-click instance -> Open Folder\n\n" +
-                "2. Drop this JAR file into that folder.\n\n" +
-                "3. Double-click this JAR file in that folder to install.\n\n";
-            System.out.println(consoleMsg);
-        }
-    }
-
-    private static final String TOOLSCREEN_DISCORD_URL = "https://discord.gg/A2v6bCJg6K";
-    private static final String MCSR_RANKED_DISCORD_URL = "https://discord.mcsrranked.com/";
-
     private static File resolveInstanceDirFromJar() {
         try {
             File jarFile = new File(getJarPath());
@@ -3447,54 +2335,6 @@ public class Main {
                 && obj.has("displayName");
         } catch (Throwable ignored) {
             return false;
-        }
-    }
-
-    private static void showMcsrLauncherWarning() {
-        try {
-            applyDarkTheme();
-
-            String message =
-                "<html><body style='width: 360px; font-family: Segoe UI, sans-serif; font-size: 13px; color: #e0e0e0;'>" +
-                "<p style='margin:0 0 12px 0; color: #FFA726;'><b>MCSR Launcher instance</b></p>" +
-                "<p style='margin:0 0 12px 0;'>This is an MCSR Launcher instance. Installing Toolscreen here manually won't work, the launcher handles it for you.</p>" +
-                "<p style='margin:0 0 12px 0;'>Use the launcher instead: <b>Edit instance &rarr; Tools &rarr; tick Toolscreen</b>.</p>" +
-                "<p style='margin:0;'>Need help? Join a Discord:</p>" +
-                "</body></html>";
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(message);
-
-            javax.swing.JButton toolscreenBtn = createStyledButton("Toolscreen");
-            javax.swing.JButton rankedBtn = createStyledButton("MCSR Ranked");
-            javax.swing.JButton closeBtn = createStyledButton("Close");
-
-            toolscreenBtn.addActionListener(e -> openUrl(TOOLSCREEN_DISCORD_URL));
-            rankedBtn.addActionListener(e -> openUrl(MCSR_RANKED_DISCORD_URL));
-
-            final javax.swing.JOptionPane pane = new javax.swing.JOptionPane(
-                msgLabel,
-                javax.swing.JOptionPane.PLAIN_MESSAGE,
-                javax.swing.JOptionPane.DEFAULT_OPTION,
-                null,
-                new Object[] { toolscreenBtn, rankedBtn, closeBtn },
-                closeBtn
-            );
-            final javax.swing.JDialog dialog = pane.createDialog(null, PROJECT_NAME + " v" + VERSION + " — MCSR Launcher Detected");
-            dialog.setDefaultCloseOperation(javax.swing.JDialog.DISPOSE_ON_CLOSE);
-            closeBtn.addActionListener(e -> dialog.dispose());
-            dialog.setVisible(true);
-        } catch (Throwable ignored) {
-            System.out.println(PROJECT_NAME + " is managed by MCSR Launcher. Enable it in the instance options instead of running this installer.");
-        }
-    }
-
-    private static void openUrl(String url) {
-        try {
-            if (java.awt.Desktop.isDesktopSupported()) {
-                java.awt.Desktop.getDesktop().browse(new java.net.URI(url));
-            }
-        } catch (Throwable ignored) {
-            System.err.println("Could not open browser. URL: " + url);
         }
     }
 
@@ -3650,9 +2490,8 @@ public class Main {
                     }
                 );
                 if (updateScheduled) {
-                    // Make it extremely obvious to the user that they must start the instance again.
-                    // This runs in pre-launch context, so a modal dialog is the most reliable.
-                    showUpdateRestartRequiredDialogBlocking();
+                    // The JAR is replaced once this process ends, so the user must start the instance again.
+                    windows().restart().show();
                     System.out.println("[" + PROJECT_NAME + "] Update scheduled; launcher exiting with code 1 to prevent game launch.");
                     launcherLog("[Updater] Update scheduled; exiting launcher with code 1.");
                     return 1;
@@ -3705,50 +2544,6 @@ public class Main {
         } catch (IOException e) {
             // The file is write-protected or in use. It only repeats injector.log.
             return pb.redirectOutput(ProcessBuilder.Redirect.appendTo(new File("NUL"))).start();
-        }
-    }
-
-    /**
-     * When a self-update is scheduled from pre-launch mode, we intentionally exit with code 1 to
-     * prevent the game from launching. This dialog makes that behavior explicit and tells the
-     * user to start the instance again.
-     */
-    private static void showUpdateRestartRequiredDialogBlocking() {
-        try {
-            applyDarkTheme();
-
-            StringBuilder body = new StringBuilder();
-            body.append("<html><body style='width: 460px; font-family: Segoe UI, sans-serif; color: #e0e0e0;'>");
-            body.append("<p style='margin:0 0 12px 0; color:#35ab4d; font-size: 26px;'><b>Update Ready</b></p>");
-            body.append("<p style='margin:0 0 12px 0; font-size: 18px;'><b>Please start the instance again.</b></p>");
-            body.append("<p style='margin:0 0 10px 0; color:#c7ced6; font-size: 13px;'>");
-            body.append("This window appeared because ").append(escapeHtml(PROJECT_NAME)).append(" downloaded an update.");
-            body.append(" The game launch was stopped on purpose so the update can be installed when you close this message.");
-            body.append("</p>");
-            body.append("<p style='margin:0; color:#9e9e9e; font-size: 12px;'>");
-            body.append("Close this message, then click <b>Play</b> / <b>Launch</b> again in your launcher.");
-            body.append("</p>");
-            body.append("</body></html>");
-
-            javax.swing.JLabel msgLabel = new javax.swing.JLabel(body.toString());
-            javax.swing.JButton okButton = createStyledButton("OK — I'll start it again");
-
-            // Blocking dialog (modal) so the user sees it before we exit with code 1.
-            showBlockingOptionDialog(
-                PROJECT_NAME + " — Restart Required",
-                msgLabel,
-                new Object[] { okButton },
-                0
-            );
-        } catch (Throwable ignored) {
-            // Fallback: console output (may not be visible in launcher context, but best-effort).
-            System.out.println("=======================================================");
-            System.out.println("  UPDATE READY — RESTART REQUIRED");
-            System.out.println("=======================================================");
-            System.out.println();
-            System.out.println("" + PROJECT_NAME + " downloaded an update and will install it now.");
-            System.out.println("Start the instance again in your launcher.");
-            System.out.println();
         }
     }
 

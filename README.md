@@ -133,3 +133,7 @@ $INST_JAVA -jar EasyInjectBundled-1.0.jar
 ```
 
 For Modrinth, place an installer in the instance profile folder and double-click it. The installer writes the pre-launch hook into that profile's `app.db`.
+
+## Font
+
+The installer windows use [Figtree](https://github.com/erikdkennedy/figtree), Copyright 2022 The Figtree Project Authors, under the [SIL Open Font License 1.1](fonts/OFL.txt).

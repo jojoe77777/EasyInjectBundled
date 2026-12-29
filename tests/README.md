@@ -28,7 +28,12 @@ Native dialog tests use the actual installer UI on a separate, invisible desktop
 They close two consecutive dialogs with cross-thread Windows button messages and
 fail with a bounded timeout if the modal message loop hangs. They also check that
 Enter clicks the button that has the keyboard focus, also after the user switched
-to another window and back.
+to another window and back, and that the progress window answers while its work runs.
+
+The installer window test lays out the windows with the embedded Figtree fonts at 100, 125,
+150 and 200 percent. It checks line breaks, margins, fonts for characters that Figtree lacks,
+shortened paths, the text for each kind of failure, and the answers of the message box that
+replaces a window. The other tests have no embedded fonts, so their windows use Segoe UI.
 
 The launcher parity suite uses real SQLite databases, including both Modrinth
 schemas, JSONB overrides, WAL mode, custom and Unicode paths, a held writer lock,
@@ -44,7 +49,9 @@ update against a local HTTP server, replace a running EXE, start the watcher in
 folders with Unicode names, and reinstall or move the instance while a watcher is
 waiting. They run the installer in folders it cannot use and check that nothing is
 copied there, match game folders through a junction, and uninstall while a stand-in launcher is open.
-The stand-in has its own EXE name, so a real Prism or MultiMC is not closed. The update
+The stand-in has its own EXE name, so a real Prism or MultiMC is not closed. They leave
+a stand-in for ATLauncher open, uninstall while `instance.cfg` is in use, and go through all
+Windows Defender windows without changing an exclusion. The update
 and reinstall tests briefly create the folders `EasyInject-update-test-<pid>` and
 `EasyInjectBundled` in `%USERPROFILE%\.config`. These local tests do not claim to replace a live launcher/game test on ARM64.
 

@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(EasyInjectExe LANGUAGES CXX RC)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../common/sqlite.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/../common/installer_window.cmake")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -105,6 +106,7 @@ target_compile_definitions(EasyInjectExe PRIVATE
 
 target_link_libraries(EasyInjectExe PRIVATE
     easyinject_sqlite
+    easyinject_installer_window
     Advapi32
     Bcrypt
     Kernel32
@@ -114,5 +116,5 @@ target_link_libraries(EasyInjectExe PRIVATE
     Shlwapi
     User32
     Winhttp
-    Comctl32
 )
+easyinject_embed_fonts(EasyInjectExe)

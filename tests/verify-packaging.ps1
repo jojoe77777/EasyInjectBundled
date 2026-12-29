@@ -212,7 +212,7 @@ foreach ($compatibilityMarker in @('PreLaunchCommand', 'prelaunch.txt', '--watch
         'prismlauncher.exe', 'multimc.exe', 'ATLauncher')) {
     if (-not $classText.Contains($compatibilityMarker)) { throw "Reduced JAR is missing compatibility marker: $compatibilityMarker" }
 }
-foreach ($failureMarker in @('UAC prompt was cancelled', 'Continue installation without the exclusion', 'exclusion verification failed')) {
+foreach ($failureMarker in @('UAC prompt was cancelled', 'Continue without the exclusions?', 'exclusion verification failed')) {
     if (-not $classText.Contains($failureMarker)) { throw "Reduced JAR is missing failure-path marker: $failureMarker" }
 }
 

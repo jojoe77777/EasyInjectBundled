@@ -36,6 +36,7 @@
             <resource><directory>${root.dir}</directory><includes><include>branding.properties</include></includes><filtering>false</filtering></resource>
             <resource><directory>${root.dir}/custom-dlls</directory><targetPath>dlls</targetPath><includes><include>*.dll</include><include>*.json</include></includes><excludes><exclude>Toolscreen.dll</exclude></excludes></resource>
             <resource><directory>${root.dir}/custom-macos</directory><targetPath>macos</targetPath><includes><include>Toolscreen-macos.zip</include></includes></resource>
+            <resource><directory>${root.dir}/fonts</directory><targetPath>fonts</targetPath></resource>
             <resource><directory>${root.dir}/src/main/resources</directory></resource>
         </resources>
         <plugins>
@@ -76,6 +77,7 @@
                             <filters><filter><artifact>${project.groupId}:${project.artifactId}</artifact><includes>
                                 <include>branding.properties</include><include>com/easyinject/BuildVariant.class</include><include>com/easyinject/DownloadCheck.class</include>
                                 <include>com/easyinject/ToolscreenInstallerMain.class</include><include>com/easyinject/ToolscreenInstallerMain$*.class</include>
+                                <include>com/easyinject/Installer*.class</include><include>com/easyinject/OsCheck.class</include><include>fonts/*</include>
                             </includes></filter></filters>
                             <transformers><transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer"><mainClass>com.easyinject.ToolscreenInstallerMain</mainClass></transformer></transformers>
                             <createDependencyReducedPom>false</createDependencyReducedPom>
