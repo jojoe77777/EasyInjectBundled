@@ -52,6 +52,7 @@ import javax.swing.JDialog;
 import javax.swing.JPanel;
 import javax.swing.KeyStroke;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.WindowConstants;
 import javax.swing.plaf.basic.BasicButtonUI;
 
@@ -170,6 +171,7 @@ final class InstallerDialog {
     private final List<Supplier<Control>> buttons = new ArrayList<Supplier<Control>>();
     private final StringBuilder plainText;
     private boolean onTop;
+    private long closeAfterMs;
     private Progress progress;
     private JDialog dialog;
     private Answer answer = Answer.CANCEL;
@@ -258,6 +260,12 @@ final class InstallerDialog {
         return this;
     }
 
+    /** The window answers CANCEL by itself then. */
+    InstallerDialog closeAfter(long milliseconds) {
+        closeAfterMs = milliseconds;
+        return this;
+    }
+
     /** Shows the window and waits for the answer. Must not be called on the event thread. */
     Answer show() {
         answer = Answer.CANCEL;
@@ -268,9 +276,13 @@ final class InstallerDialog {
         try {
             SwingUtilities.invokeAndWait(() -> {
                 KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(keys);
+                JDialog window = create(true);
+                Timer timer = closeAfterMs > 0 ? new Timer((int) closeAfterMs, event -> close(Answer.CANCEL)) : null;
+                if (timer != null) timer.start();
                 try {
-                    create(true).setVisible(true);
+                    window.setVisible(true);
                 } finally {
+                    if (timer != null) timer.stop();
                     KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(keys);
                 }
             });

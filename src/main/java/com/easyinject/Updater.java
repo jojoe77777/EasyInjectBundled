@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Properties;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -21,15 +22,16 @@ import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
 /**
- * Optional self-updater for the pre-launch (launcher) mode.
+ * Optional self-updater, before the launch of the game.
  *
  * Design goals:
  * - Never block game launch unless the user explicitly confirms the update.
  * - No hardcoded repository URLs: all endpoints come from branding.properties.
- * - Windows-friendly replace flow: the running JAR cannot overwrite itself, so we
- *   download into the persistent excluded dlls folder, check the file, and then spawn
- *   a detached script which replaces the JAR after this process exits, then spawns the
- *   watcher. If the JAR cannot be replaced, the next launch says so.
+ * - The old pre-launch command needs a Windows-friendly replace flow: the running JAR
+ *   cannot overwrite itself, so we download into the persistent excluded dlls folder,
+ *   check the file, and then spawn a detached script which replaces the JAR after this
+ *   process exits, then spawns the watcher. If the JAR cannot be replaced, the next
+ *   launch says so. The wrapper installs an update itself, see WrapperLaunch.
  */
 public final class Updater {
 
@@ -55,19 +57,8 @@ public final class Updater {
     }
 
     /**
-     * @return true if an update was accepted and we scheduled replacement + watcher spawn.
-     */
-    public static boolean maybeUpdateAndRescheduleWatcher(
-        String projectName,
-        String currentVersion,
-        String currentJarPath,
-        String javaExe,
-        String workingDir
-    ) {
-        return maybeUpdateAndRescheduleWatcher(projectName, currentVersion, currentJarPath, javaExe, workingDir, null);
-    }
-
-    /**
+     * The old pre-launch command: the update replaces the JAR in the instance folder.
+     *
      * @return true if an update was accepted and we scheduled replacement + watcher spawn.
      */
     public static boolean maybeUpdateAndRescheduleWatcher(
@@ -78,18 +69,6 @@ public final class Updater {
         String workingDir,
         LogSink logSink
     ) {
-        if (projectName == null) {
-            projectName = "EasyInject";
-        }
-        if (currentVersion == null) {
-            currentVersion = "";
-        }
-
-        if (isHeadless()) {
-            log(logSink, "Skipped: headless environment");
-            return false;
-        }
-
         File jarFile = safeFile(currentJarPath);
         if (jarFile == null || !jarFile.isFile() || !jarFile.getName().toLowerCase().endsWith(".jar")) {
             log(logSink, "Skipped: current path is not a JAR");
@@ -99,6 +78,51 @@ public final class Updater {
         // Always target a stable filename in the same folder, so that the launcher
         // PreLaunchCommand can keep pointing to <brand>.jar forever.
         File targetJar = resolveStableTargetJar(projectName, jarFile);
+        File downloadedJar = new File(Main.getPreferredPersistentDllDir(), "update-download.jar");
+        if (!downloadUpdate(projectName, currentVersion, targetJar.getName(), downloadedJar, updateFailedMarker(targetJar), 0, logSink)) {
+            return false;
+        }
+
+        try {
+            scheduleReplaceAndWatcherSpawn(
+                javaExe,
+                workingDir,
+                downloadedJar,
+                targetJar
+            );
+            log(logSink, "Scheduled replace of: " + targetJar.getAbsolutePath());
+            return true;
+        } catch (Exception e) {
+            log(logSink, "Failed to schedule update install: " + e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : ""));
+            new InstallerWindows(projectName, currentVersion).updateFailed(InstallerWindows.reason(e)).show();
+            return false;
+        }
+    }
+
+    // With a time limit, the question about the update leaves some of it for the download.
+    private static final long QUESTION_LIMIT_MS = 60_000;
+
+    /**
+     * Looks for a newer version, asks, and downloads it to the given file.
+     *
+     * @param failedMarker exists if the last update did not work, or null
+     * @param limitMs for all of it, or 0. After that, the windows close by themselves and the game starts.
+     * @return true if the file is there, complete and checked.
+     */
+    static boolean downloadUpdate(
+        String projectName,
+        String currentVersion,
+        String jarName,
+        File downloadedJar,
+        File failedMarker,
+        long limitMs,
+        LogSink logSink
+    ) {
+        long end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limitMs);
+        if (isHeadless()) {
+            log(logSink, "Skipped: headless environment");
+            return false;
+        }
 
         Properties props = loadBrandingProperties();
         String apiUrl = trimToNull(props.getProperty("update.latestReleaseApiUrl"));
@@ -131,10 +155,9 @@ public final class Updater {
         String remoteVersion = normalizeVersion(latest.tagName);
         String localVersion = normalizeVersion(currentVersion);
         log(logSink, "Current=" + (localVersion.isEmpty() ? currentVersion : localVersion) + ", Latest=" + remoteVersion);
-        File failedMarker = updateFailedMarker(targetJar);
-        boolean lastUpdateFailed = failedMarker.exists();
+        boolean lastUpdateFailed = failedMarker != null && failedMarker.exists();
         if (lastUpdateFailed) {
-            log(logSink, "The last update could not replace " + targetJar.getAbsolutePath());
+            log(logSink, "The last update could not replace the JAR");
             //noinspection ResultOfMethodCallIgnored
             failedMarker.delete();
         }
@@ -146,57 +169,46 @@ public final class Updater {
         log(logSink, "Update available");
 
         InstallerWindows windows = new InstallerWindows(projectName, localVersion.isEmpty() ? currentVersion : localVersion);
-        if (windows.update(remoteVersion, lastUpdateFailed, releasesUrl).show() != InstallerDialog.Answer.OK) {
+        InstallerDialog question = windows.update(remoteVersion, lastUpdateFailed, releasesUrl);
+        if (limitMs > 0) question.closeAfter(Math.min(QUESTION_LIMIT_MS, remainingMs(end)));
+        if (question.show() != InstallerDialog.Answer.OK) {
             log(logSink, "User declined update");
             return false;
         }
 
         String canonicalAssetName = BuildVariant.canonicalJarAssetName(props, remoteVersion);
-        Asset asset = chooseAsset(latest.assetsJson, canonicalAssetName, assetNameRegex, targetJar.getName());
+        Asset asset = chooseAsset(latest.assetsJson, canonicalAssetName, assetNameRegex, jarName);
+        String problem;
         if (asset == null || asset.browserDownloadUrl == null) {
             log(logSink, "Update found but no matching .jar asset was found");
-            windows.updateFailed("The release has no .jar file to download.").show();
-            return false;
-        }
-
-        log(logSink, "Selected asset: " + asset.name);
-
-        File updateDir = Main.getPreferredPersistentDllDir();
-        if ((updateDir.exists() && updateDir.isDirectory()) || updateDir.mkdirs()) {
-            log(logSink, "Using persistent update directory: " + updateDir.getAbsolutePath());
+            problem = "The release has no .jar file to download.";
         } else {
-            log(logSink, "Persistent update directory could not be created; attempting to continue with: " + updateDir.getAbsolutePath());
+            log(logSink, "Selected asset: " + asset.name);
+            try {
+                downloadWithProgress(windows.downloading(remoteVersion, asset.size), asset, downloadedJar,
+                    limitMs > 0 ? remainingMs(end) : 0);
+                log(logSink, "Download complete: " + downloadedJar.getAbsolutePath());
+                return true;
+            } catch (TimeoutException e) {
+                log(logSink, "The download took too long for this launcher. The next launch asks again.");
+                return false;
+            } catch (Exception e) {
+                log(logSink, "Download failed: " + e);
+                //noinspection ResultOfMethodCallIgnored
+                downloadedJar.delete();
+                String reason = InstallerWindows.reason(e);
+                problem = reason.endsWith(".") ? reason : "The download failed (" + reason + ").";
+            }
         }
+        InstallerDialog failed = windows.updateFailed(problem);
+        if (limitMs > 0) failed.closeAfter(remainingMs(end));
+        failed.show();
+        return false;
+    }
 
-        File downloadedJar = new File(updateDir, "update-" + remoteVersion + ".jar");
-
-        try {
-            downloadWithProgress(windows.downloading(remoteVersion, asset.size), asset, downloadedJar);
-        } catch (Exception e) {
-            log(logSink, "Download failed: " + e);
-            //noinspection ResultOfMethodCallIgnored
-            downloadedJar.delete();
-            String reason = InstallerWindows.reason(e);
-            windows.updateFailed(reason.endsWith(".") ? reason : "The download failed (" + reason + ").").show();
-            return false;
-        }
-
-        log(logSink, "Download complete: " + downloadedJar.getAbsolutePath());
-
-        try {
-            scheduleReplaceAndWatcherSpawn(
-                javaExe,
-                workingDir,
-                downloadedJar,
-                targetJar
-            );
-            log(logSink, "Scheduled replace of: " + targetJar.getAbsolutePath());
-            return true;
-        } catch (Exception e) {
-            log(logSink, "Failed to schedule update install: " + e.getClass().getSimpleName() + ": " + (e.getMessage() != null ? e.getMessage() : ""));
-            windows.updateFailed(InstallerWindows.reason(e)).show();
-            return false;
-        }
+    /** At least 1, because 0 means no limit. */
+    private static long remainingMs(long end) {
+        return Math.max(1, TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime()));
     }
 
     private static Properties loadBrandingProperties() {
@@ -346,14 +358,21 @@ public final class Updater {
     private static final long CHECK_LIMIT_MS = 6000;
 
     static LatestRelease fetchLatestRelease(String apiUrl, long limitMs) throws Exception {
-        FutureTask<LatestRelease> check = new FutureTask<LatestRelease>(() -> fetchLatestRelease(apiUrl));
-        Thread thread = new Thread(check, "EasyInject-update-check");
+        try {
+            return runWithin(limitMs, () -> fetchLatestRelease(apiUrl));
+        } catch (TimeoutException e) {
+            throw new IOException("no complete answer within " + limitMs / 1000 + " seconds");
+        }
+    }
+
+    /** After the limit, the work goes on in a thread that ends with this process. */
+    private static <T> T runWithin(long limitMs, Callable<T> work) throws Exception {
+        FutureTask<T> task = new FutureTask<T>(work);
+        Thread thread = new Thread(task, "EasyInject-update");
         thread.setDaemon(true);
         thread.start();
         try {
-            return check.get(limitMs, TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            throw new IOException("no complete answer within " + limitMs / 1000 + " seconds");
+            return task.get(limitMs, TimeUnit.MILLISECONDS);
         } catch (ExecutionException e) {
             throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
         }
@@ -579,16 +598,21 @@ public final class Updater {
         }
     }
 
-    private static void downloadWithProgress(InstallerDialog window, Asset asset, File outFile) throws IOException {
+    private static void downloadWithProgress(InstallerDialog window, Asset asset, File outFile, long limitMs) throws Exception {
         window.open();
         try {
-            //noinspection ResultOfMethodCallIgnored
-            outFile.getParentFile().mkdirs();
-            downloadToFile(asset.browserDownloadUrl, outFile, (bytesRead, contentLength) -> {
-                long total = contentLength > 0 ? contentLength : asset.size;
-                window.setProgress(total > 0 ? (double) bytesRead / total : 0, InstallerWindows.amount(bytesRead, total));
-            });
-            DownloadCheck.requireValidJar(outFile, asset.size, asset.digest);
+            Callable<Void> download = () -> {
+                //noinspection ResultOfMethodCallIgnored
+                outFile.getParentFile().mkdirs();
+                downloadToFile(asset.browserDownloadUrl, outFile, (bytesRead, contentLength) -> {
+                    long total = contentLength > 0 ? contentLength : asset.size;
+                    window.setProgress(total > 0 ? (double) bytesRead / total : 0, InstallerWindows.amount(bytesRead, total));
+                });
+                DownloadCheck.requireValidJar(outFile, asset.size, asset.digest);
+                return null;
+            };
+            if (limitMs > 0) runWithin(limitMs, download);
+            else download.call();
         } finally {
             window.close();
         }

@@ -3,10 +3,12 @@
  *
  * Full port of the Java DLL injector to a standalone Windows EXE.
  * All functionality is preserved:
- *   - Launcher Mode (--prelaunch): run prelaunch.txt, self-update, spawn watcher
+ *   - Wrapper Mode (--before-launch): run prelaunch.txt, look for an update. toolscreen-wrapper.exe starts it before the game
+ *   - Install Files Mode (--install-files): put the bundled files into the folder of toolscreen-wrapper.exe
+ *   - Launcher Mode (--prelaunch): the same for setups of older versions, with an update of itself and the watcher
  *   - Watcher Mode (--watcher): poll for Minecraft Java process, wait for window, inject DLLs
  *   - Info Mode (--info): list bundled DLLs with SHA-512 hashes
- *   - Install Mode (double-click): detect instance.cfg / instance.json, install PreLaunchCommand
+ *   - Install Mode (double-click): detect instance.cfg / instance.json, install the wrapper command
  *
  * DLLs and branding.properties are embedded directly in the EXE as Win32 resources.
  * At runtime, embedded DLLs are extracted to %USERPROFILE%/.config/<brand>/dlls for injection.
@@ -54,6 +56,7 @@
 #include "../../common/watcher_process.h"
 #include "../../common/process_tree.h"
 #include "../../common/update_install.h"
+#include "../../common/wrapper_install.h"
 #include "../../common/installer_texts.h"
 #include "../../common/installer_window.h"
 
@@ -78,6 +81,8 @@ extern "C" NTSTATUS NTAPI NtQueryInformationProcess(
 static const wchar_t* WATCHER_ARG        = L"--watcher";
 static const wchar_t* INFO_ARG           = L"--info";
 static const wchar_t* PRELAUNCH_ARG      = L"--prelaunch";
+static const wchar_t* BEFORE_LAUNCH_ARG  = L"--before-launch";
+static const wchar_t* INSTALL_FILES_ARG  = L"--install-files";
 static const wchar_t* LOG_FILE_NAME     = L"injector.log";
 static const int BRANDING_RESOURCE_ID = 101;
 static const int DLL_INDEX_RESOURCE_ID = 102;
@@ -91,7 +96,7 @@ static std::string g_updateApiUrl;
 static std::string g_releasesUrl;
 static std::string g_assetNameRegex;
 
-struct EmbeddedDllEntry {
+struct EmbeddedResourceEntry {
     int resourceId;
     std::string fileName;
 };
@@ -269,6 +274,11 @@ static std::string getBrandedConfigFolderName() {
 }
 
 static fs::path getPreferredPersistentDllDir() {
+#if defined(EASYINJECT_TESTS)
+    // The tests leave the player's folder alone.
+    if (const wchar_t* profile = _wgetenv(L"EASYINJECT_TEST_PROFILE"))
+        return fs::path(profile) / L".config" / toWide(getBrandedConfigFolderName()) / L"dlls";
+#endif
     wchar_t profileDir[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PROFILE, nullptr, 0, profileDir))) {
         fs::path p = fs::path(profileDir) / L".config" / toWide(getBrandedConfigFolderName()) / L"dlls";
@@ -351,8 +361,8 @@ static bool loadEmbeddedResourceText(int resourceId, std::string& outText) {
     return true;
 }
 
-static std::vector<EmbeddedDllEntry> getEmbeddedDllEntries() {
-    std::vector<EmbeddedDllEntry> entries;
+static std::vector<EmbeddedResourceEntry> getEmbeddedResourceEntries() {
+    std::vector<EmbeddedResourceEntry> entries;
     std::string manifest;
     if (!loadEmbeddedResourceText(DLL_INDEX_RESOURCE_ID, manifest)) return entries;
 
@@ -422,6 +432,12 @@ static bool hasArg(int argc, wchar_t* argv[], const wchar_t* arg) {
     for (int i = 1; i < argc; i++)
         if (_wcsicmp(argv[i], arg) == 0) return true;
     return false;
+}
+
+static std::wstring getArgValue(int argc, wchar_t* argv[], const wchar_t* arg) {
+    for (int i = 1; i < argc - 1; i++)
+        if (_wcsicmp(argv[i], arg) == 0) return argv[i + 1];
+    return {};
 }
 
 // ============================================================================
@@ -1353,9 +1369,10 @@ static Asset chooseAsset(const std::vector<std::string>& assetJsons, const std::
 
 /**
  * Check for updates and optionally download and install one.
- * Returns true if an update was installed (caller should exit with code 1).
+ * Returns true if an update was installed. With a folder, the update is only put there, under the stable name of the EXE.
+ * The question answers itself with "Not now" after questionMs, if that is not 0.
  */
-static bool maybeUpdate() {
+static bool maybeUpdate(const fs::path& folder = {}, UINT questionMs = 0) {
     std::string apiUrl = g_updateApiUrl;
     if (apiUrl.empty()) {
         // Try to derive from releases URL
@@ -1409,7 +1426,7 @@ static bool maybeUpdate() {
     logMsg("[Updater] Update available!");
 
     const std::wstring newVersion = toWide(remoteVer);
-    if (InstallerWindow::show(InstallerTexts::updateAvailable(brand(), newVersion, toWide(g_releasesUrl))) != InstallerTexts::Update) {
+    if (InstallerWindow::show(InstallerTexts::updateAvailable(brand(), newVersion, toWide(g_releasesUrl)), questionMs) != InstallerTexts::Update) {
         logMsg("[Updater] User declined update");
         return false;
     }
@@ -1426,9 +1443,9 @@ static bool maybeUpdate() {
     logMsg("[Updater] Downloading: " + asset.name + " from " + asset.downloadUrl);
 
     // Download
-    fs::path tempDir = fs::temp_directory_path() / toWide(g_projectName + "-update");
-    fs::create_directories(tempDir);
-    fs::path downloadedExe = tempDir / ("update-" + remoteVer + ".exe");
+    fs::path updateDir = folder.empty() ? fs::temp_directory_path() / toWide(g_projectName + "-update") : folder;
+    fs::create_directories(updateDir);
+    fs::path downloadedExe = updateDir / ("update-" + remoteVer + ".exe");
 
     bool ok = false;
     InstallerWindow::showWhile(InstallerTexts::downloadingUpdate(brand(), newVersion), [&](const InstallerWindow::Report& report) {
@@ -1446,6 +1463,14 @@ static bool maybeUpdate() {
     }
 
     logMsg("[Updater] Download complete: " + downloadedExe.u8string());
+
+    if (!folder.empty()) {
+        if (UpdateInstall::renameWithRetry(downloadedExe, folder / getStableExeFileName())) return true;
+        const DWORD error = GetLastError();
+        logMsg("[Updater] Could not rename the download (Windows error " + std::to_string(error) + ")");
+        InstallerWindow::show(InstallerTexts::updateFailed(brand(), L"The download could not be saved."));
+        return false;
+    }
 
     fs::path targetExe = getExeDir() / getStableExeFileName();
     std::string installError;
@@ -1474,6 +1499,9 @@ static bool maybeUpdate() {
 /**
  * Copy embedded DLL resources to the persistent extraction directory.
  */
+// The wrapper is for the launcher, so the watcher does not extract it.
+static bool isWrapperResourceName(const std::string& fileName) { return toLower(fileName) == WrapperCommand::FILE_NAME; }
+
 static bool isInjectableDllResourceName(const std::string& fileName) {
     const std::string lowerName = toLower(fileName);
     return lowerName.size() >= 4 &&
@@ -1489,14 +1517,14 @@ static bool isInjectableDllResourceName(const std::string& fileName) {
 static PayloadInstall::Dlls extractEmbeddedResourcesToPersistentDir(const std::string& payloadArch) {
     std::vector<PayloadInstall::File> files;
     PayloadInstall::Dlls dlls;
-    auto bundled = getEmbeddedDllEntries();
+    auto bundled = getEmbeddedResourceEntries();
     const bool hasMatchingArchitectureSpecificToolscreen = std::any_of(
-        bundled.begin(), bundled.end(), [&payloadArch](const EmbeddedDllEntry& entry) {
+        bundled.begin(), bundled.end(), [&payloadArch](const EmbeddedResourceEntry& entry) {
             return toLower(entry.fileName) == "toolscreen_" + payloadArch + ".dll";
         });
     for (auto& entry : bundled) {
         const std::string lowerName = toLower(entry.fileName);
-        if (hasMatchingArchitectureSpecificToolscreen && lowerName == "toolscreen.dll") {
+        if (isWrapperResourceName(lowerName) || (hasMatchingArchitectureSpecificToolscreen && lowerName == "toolscreen.dll")) {
             continue;
         }
         const bool x64Payload = lowerName == "liblogger_x64.dll" || lowerName == "toolscreen_x64.dll";
@@ -1538,151 +1566,7 @@ static PayloadInstall::Dlls extractEmbeddedResourcesToPersistentDir(const std::s
 // ============================================================================
 // Instance config installation (instance.cfg / instance.json)
 // ============================================================================
-namespace InstanceConfig {
-
-struct InstallResult {
-    bool success;
-    InstallerTexts::Failure failure = {};
-    bool cancelled = false; // By the user, who does not need another window about it.
-};
-
-/**
- * Build the prelaunch command for the exe. Since we're an exe, no Java needed!
- * Default format: \"$INST_DIR/<subfolderPrefix><exeFilename>\" --prelaunch
- * ATLauncher format: "$INST_DIR/<subfolderPrefix><exeFilename>" --prelaunch
- */
-static std::string buildPreLaunchCommand(const std::string& exeRelativePath, bool quoteExecutablePath = true) {
-    std::string exePath = "$INST_DIR/" + exeRelativePath;
-    if (quoteExecutablePath) {
-        return "\\\"" + exePath + "\\\" --prelaunch";
-    }
-    return "\"" + exePath + "\" --prelaunch";
-}
-
-
-static std::vector<std::wstring> atLauncherImageNames = {L"ATLauncher.exe"};
-
-static bool ensureAtLauncherClosed(bool isUninstalling) {
-    for (;;) {
-        bool running = !ProcessUtils::findProcessesByImageNames(atLauncherImageNames).empty();
-        for (const auto& process : ProcessUtils::findProcessesByImageNames({L"java.exe", L"javaw.exe"})) {
-            if (LauncherSupport::isAtLauncher(toUtf8(ProcessUtils::getProcessCommandLine(process.processId)))) running = true;
-        }
-        if (!running) return true;
-        if (InstallerWindow::show(InstallerTexts::closeAtLauncher(brand(), isUninstalling)) != InstallerTexts::TryAgain) return false;
-    }
-}
-
-// Overwrites any existing pre-launch command; users run their own commands from prelaunch.txt.
-static InstallResult installPreLaunchCommandCfg(const fs::path& cfgFile, const std::string& command) {
-    std::ifstream fin(cfgFile);
-    if (!fin.is_open()) return {false, InstallerTexts::cannotAccess(cfgFile)};
-
-    std::vector<std::string> lines;
-    std::string line;
-    while (std::getline(fin, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        lines.push_back(line);
-    }
-    if (fin.bad()) return {false, InstallerTexts::cannotAccess(cfgFile)};
-    fin.close();
-
-    try {
-        ConfigFile::writeLines(cfgFile, InstanceCfg::update(lines, command));
-        return {true};
-    } catch (const std::exception& e) {
-        return {false, InstallerTexts::failureOf(e)};
-    }
-}
-
-
-static InstallResult installPreLaunchCommandJson(const fs::path& jsonFile, const std::string& command) {
-    if (!ensureAtLauncherClosed(command.empty())) return {false, {}, true};
-    try {
-        std::ifstream fin(jsonFile, std::ios::binary);
-        if (!fin) return {false, InstallerTexts::cannotAccess(jsonFile)};
-        std::string text((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
-        if (fin.bad()) return {false, InstallerTexts::cannotAccess(jsonFile)};
-        fin.close();
-        ConfigFile::write(jsonFile, InstanceJson::update(InstanceJson::parse(text), command));
-        return {true};
-    } catch (const std::exception& e) {
-        return {false, InstallerTexts::failureOf(e)};
-    }
-}
-
-/**
- * Kill launcher processes (Prism/MultiMC) before modifying config.
- */
-static std::vector<std::wstring> launcherImageNames = {L"prismlauncher.exe", L"multimc.exe"};
-static std::vector<std::wstring> savedLauncherCommands;
-
-static void saveLaunchers() {
-    for (const auto& launcher : ProcessUtils::findProcessesByImageNames(launcherImageNames)) {
-        const auto path = ProcessUtils::getProcessExecutablePath(launcher.processId);
-        if (path.empty()) continue;
-        const auto command = toWide(LauncherSupport::restartCommand(toUtf8(path),
-            toUtf8(ProcessUtils::getProcessCommandLine(launcher.processId)),
-            toUtf8(ProcessUtils::getProcessWorkingDirectory(launcher.processId))));
-        if (std::find(savedLauncherCommands.begin(), savedLauncherCommands.end(), command) == savedLauncherCommands.end())
-            savedLauncherCommands.push_back(command);
-    }
-}
-
-static std::wstring launcherName(const std::wstring& imageName) {
-    if (iequalsW(imageName, L"prismlauncher.exe")) return L"Prism Launcher";
-    if (iequalsW(imageName, L"multimc.exe")) return L"MultiMC";
-    return fs::path(imageName).stem().wstring();
-}
-
-// Returns the name of a launcher that did not close, or nothing.
-static std::wstring killLaunchers() {
-    auto launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
-    for (const auto& launcher : launchers) {
-        HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launcher.processId);
-        if (!process) {
-            if (GetLastError() == ERROR_INVALID_PARAMETER) continue; // Already exited.
-            return launcherName(launcher.exeName);
-        }
-        bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
-        if (!exited && TerminateProcess(process, 1)) exited = WaitForSingleObject(process, 10000) == WAIT_OBJECT_0;
-        CloseHandle(process);
-        if (!exited) return launcherName(launcher.exeName);
-    }
-    launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
-    return launchers.empty() ? L"" : launcherName(launchers[0].exeName);
-}
-
-// Installs or removes the command. A running launcher would write its own copy of the settings back.
-static InstallResult updateCfgWithLaunchersClosed(const fs::path& cfgFile, const std::string& command) {
-    saveLaunchers();
-    const auto running = killLaunchers();
-    if (!running.empty()) return {false, {InstallerTexts::Failure::Reason::Launcher, running}};
-    return installPreLaunchCommandCfg(cfgFile, command);
-}
-
-static void restartLaunchers() {
-    for (auto& cmd : savedLauncherCommands) {
-        STARTUPINFOW si{}; si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            CloseHandle(pi.hProcess);
-            CloseHandle(pi.hThread);
-        }
-    }
-    savedLauncherCommands.clear();
-}
-
-static void ensurePrelaunchTxtExists() {
-    try {
-        fs::path f = LauncherSupport::prelaunchFile(getExeDir());
-        if (!fs::exists(f)) {
-            std::ofstream out(f);
-        }
-    } catch (...) {}
-}
-
-} // namespace InstanceConfig
+#include "../../common/instance_config.h"
 
 // ============================================================================
 // prelaunch.txt execution
@@ -1691,12 +1575,11 @@ static fs::path resolveInstanceRootDir() {
     return LauncherSupport::instanceRoot(getExeDir());
 }
 
-static std::wstring getWatcherInstance() {
-    return toWide(g_projectName) + L"|" + toLowerW(normalizePathForCompare(resolveInstanceRootDir().wstring()));
+static std::wstring getWatcherInstance(const fs::path& instanceDir) {
+    return toWide(g_projectName) + L"|" + toLowerW(normalizePathForCompare(instanceDir.wstring()));
 }
 
-static bool runInstancePrelaunchTxt() {
-    const fs::path prelaunchTxt = LauncherSupport::prelaunchFile(getExeDir());
+static bool runPrelaunchTxt(const fs::path& prelaunchTxt) {
     if (!fs::exists(prelaunchTxt)) return true;
 
     std::cout << "[" << g_projectName << "] Executing prelaunch.txt chain..." << std::endl;
@@ -1753,7 +1636,7 @@ static int runInfoMode() {
     std::cout << "Bundled DLLs:" << std::endl;
     std::cout << "-------------------------------------------" << std::endl;
 
-    auto dlls = getEmbeddedDllEntries();
+    auto dlls = getEmbeddedResourceEntries();
     for (auto& dll : dlls) {
         std::vector<uint8_t> data;
         if (!loadEmbeddedResourceBytes(dll.resourceId, data)) {
@@ -1765,6 +1648,11 @@ static int runInfoMode() {
         std::string hash = computeSha512(data);
         std::cout << std::endl;
         std::cout << "  Name:   " << dll.fileName << std::endl;
+        std::cout << "  Type:   "
+                  << (isInjectableDllResourceName(dll.fileName)
+                          ? "injectable DLL"
+                          : "support resource")
+                  << std::endl;
         std::cout << "  Size:   " << data.size() << " bytes" << std::endl;
         std::cout << "  SHA512: " << hash << std::endl;
     }
@@ -1775,11 +1663,15 @@ static int runInfoMode() {
 }
 
 #include "../../common/watcher_mode.h"
+#include "../../common/wrapper_mode.h"
 
 /**
  * Launcher mode: run pre-launch commands, check for updates, spawn watcher.
  */
 static int runLauncherMode() {
+    // The wrapper does all of this, and it would happen twice.
+    if (InstanceConfig::usesWrapper(resolveInstanceRootDir())) return 0;
+
     fs::path workingDir = fs::current_path();
     fs::path logDir = LauncherSupport::instanceRoot(workingDir);
 
@@ -1790,10 +1682,10 @@ static int runLauncherMode() {
 
     std::cout << "[" << g_projectName << "] Starting launcher mode" << std::endl;
 
-    const WatcherProcess::Turn turn(getWatcherInstance(), resolveInstanceRootDir());
+    const WatcherProcess::Turn turn(getWatcherInstance(resolveInstanceRootDir()), resolveInstanceRootDir());
     UpdateInstall::removePreviousExe(getExeDir() / getStableExeFileName());
 
-    if (!runInstancePrelaunchTxt()) return 1;
+    if (!runPrelaunchTxt(LauncherSupport::prelaunchFile(getExeDir()))) return 1;
 
     // Check for updates
     try {
@@ -1827,7 +1719,7 @@ static int runLauncherMode() {
 }
 
 /**
- * Install mode (double-click): detect instance config and install PreLaunchCommand.
+ * Install mode (double-click): install the bundled files for the wrapper and the wrapper command of the instance.
  */
 #include "../../common/install_dialog.h"
 #include "../../common/native_launcher_install.h"
@@ -1835,81 +1727,42 @@ static int runLauncherMode() {
 static int runInstallMode() {
     const fs::path instanceDir = resolveInstanceRootDir();
     if (LauncherSupport::isMcsr(instanceDir)) { InstallerWindow::show(InstallerTexts::managedByMcsr(brand())); return 1; }
-    fs::path exeDir = getExeDir();
-    fs::path exePath = getExePath();
-    std::wstring exeFilename = exePath.filename().wstring();
-    std::wstring stableFilename = getStableExeFileName();
-    fs::path stableExe = exeDir / stableFilename;
-    const bool isStableExe = iequalsW(exeFilename, stableFilename);
+    const fs::path exePath = getExePath();
+    const fs::path stableExe = getExeDir() / getStableExeFileName();
 
-    // Nothing is copied or excluded outside an instance. An EXE that is already there is still replaced first,
-    // because the user may have set up the launcher by hand.
-    const bool replacesExe = !isStableExe && fs::exists(stableExe);
+    // Setups of older versions have an EXE in the instance. It is still replaced, and first of all, because the user may have
+    // set up the launcher by hand.
+    const bool replacesExe = !iequalsW(exePath.filename().wstring(), stableExe.filename().wstring()) && fs::exists(stableExe);
     if (!replacesExe && !checkInstance(instanceDir)) return 1;
-    const WatcherProcess::Turn turn(getWatcherInstance(), resolveInstanceRootDir());
-
-    // Create/copy stable exe
-    if (!isStableExe) {
+    const WatcherProcess::Turn turn(getWatcherInstance(instanceDir), instanceDir);
+    if (replacesExe) {
         try {
             UpdateInstall::copyWithRetry(exePath, stableExe);
-            exeFilename = stableFilename;
         } catch (const std::exception& e) {
             InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(e)));
             return 1;
         }
+        if (!checkInstance(instanceDir)) return 1;
     }
 
-    if (replacesExe && !checkInstance(instanceDir)) return 1;
-
-    // Prepare DLL folder
-    fs::path persistentDllDir = getPreferredPersistentDllDir();
-    std::error_code dllDirError;
-    fs::create_directories(persistentDllDir, dllDirError);
-
-    if (!fs::exists(persistentDllDir)) {
-        const fs::filesystem_error error("Could not create the DLL folder", persistentDllDir, dllDirError);
+    // Prepare the folder of the wrapper
+    const fs::path wrapperDir = getWrapperDir();
+    std::error_code dirError;
+    fs::create_directories(wrapperDir, dirError);
+    if (!fs::exists(wrapperDir)) {
+        const fs::filesystem_error error("Could not create the DLL folder", wrapperDir, dirError);
         InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(error)));
         return 1;
     }
+    if (!checkCommand(instanceDir, wrapperDir)) return 1;
 
-    // Determine subfolder prefix if exe is in minecraft/.minecraft
-    std::string subfolderPrefix;
-    if (instanceDir != exeDir) subfolderPrefix = toUtf8(exeDir.filename().wstring()) + "/";
-
-    std::string exeRelPath = subfolderPrefix + toUtf8(exeFilename);
-    std::string prelaunchCmd = InstanceConfig::buildPreLaunchCommand(exeRelPath);
-    std::string prelaunchCmdAtLauncher = InstanceConfig::buildPreLaunchCommand(exeRelPath, false);
-
-    if (auto result = installModrinth(instanceDir, stableExe)) return *result;
-
-    // Look for instance.cfg (MultiMC/Prism) or instance.json (ATLauncher)
-    fs::path cfgFile = instanceDir / L"instance.cfg";
-    fs::path jsonFile = instanceDir / L"instance.json";
-
-    if (fs::exists(cfgFile)) {
-        auto result = InstanceConfig::updateCfgWithLaunchersClosed(cfgFile, prelaunchCmd);
-        if (result.success) {
-            InstanceConfig::ensurePrelaunchTxtExists();
-            showInstallSuccessDialogWithUninstall(cfgFile, instanceDir);
-            InstanceConfig::restartLaunchers();
-        } else {
-            InstallerWindow::show(InstallerTexts::installFailed(brand(), result.failure));
-            InstanceConfig::restartLaunchers();
-        }
-        return result.success ? 0 : 1;
-    } else if (fs::exists(jsonFile)) {
-        std::string atlCmd = prelaunchCmdAtLauncher;
-        auto result = InstanceConfig::installPreLaunchCommandJson(jsonFile, atlCmd);
-        if (result.success) {
-            InstanceConfig::ensurePrelaunchTxtExists();
-            showInstallSuccessDialogWithUninstall(jsonFile, instanceDir);
-        } else if (!result.cancelled) {
-            InstallerWindow::show(InstallerTexts::installFailed(brand(), result.failure));
-        }
-        return result.success ? 0 : 1;
+    try {
+        installWrapperFiles(wrapperDir);
+    } catch (const std::exception& e) {
+        InstallerWindow::show(InstallerTexts::installFailed(brand(), InstallerTexts::failureOf(e)));
+        return 1;
     }
-
-    return 1;
+    return installCommand(instanceDir, wrapperDir);
 }
 
 // ============================================================================
@@ -1923,6 +1776,14 @@ static int runMode(int argc, wchar_t* argv[], bool& installing) {
 
     if (hasArg(argc, argv, WATCHER_ARG)) {
         return runWatcherMode(WatcherProcess::parseLauncher(argc, argv), WatcherProcess::parseStarted(argc, argv));
+    }
+
+    if (hasArg(argc, argv, BEFORE_LAUNCH_ARG)) {
+        return runBeforeLaunchMode(getArgValue(argc, argv, BEFORE_LAUNCH_ARG));
+    }
+
+    if (hasArg(argc, argv, INSTALL_FILES_ARG)) {
+        return runInstallFilesMode();
     }
 
     // Check if running from pre-launch or double-clicked

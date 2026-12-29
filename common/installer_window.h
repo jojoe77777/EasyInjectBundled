@@ -75,7 +75,7 @@ constexpr int FONT_RESOURCES[] = {201, 202, 203}; // The same numbers as in inst
 
 namespace Detail {
 constexpr UINT WM_APP_FINISHED = WM_APP + 1;
-constexpr UINT_PTR PROGRESS_TIMER = 1;
+constexpr UINT_PTR PROGRESS_TIMER = 1, ANSWER_TIMER = 2;
 constexpr int TEXT_ID = 1001;
 
 constexpr DWORD BACKGROUND = 0x151619, INK = 0xf1f1f3, MUTED = 0xa9aab1, DIM = 0x8f9098, UNDERLINE = 0x4a4b53,
@@ -959,6 +959,10 @@ inline LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
     }
 
     case WM_TIMER:
+        if (wParam == ANSWER_TIMER) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
         if (state->content.progressText) {
             state->layout();
             SetWindowTextW(state->text, (plainText(state->content) + L"\n" + state->progressText()).c_str());
@@ -1079,11 +1083,12 @@ inline int showMessageBox(const Content& content) {
 }
 } // namespace Detail
 
-// Shows the window and returns the id of the choice.
-inline int show(const Content& content) {
+// Shows the window and returns the id of the choice. After answerMs, if that is not 0, the answer is the same as for Escape.
+inline int show(const Content& content, UINT answerMs = 0) {
     Detail::State state{content, nullptr, content.cancelled};
     const HWND hwnd = Detail::open(state);
     if (!hwnd) return Detail::showMessageBox(content);
+    if (answerMs) SetTimer(hwnd, Detail::ANSWER_TIMER, answerMs, nullptr);
     Detail::runLoop(hwnd, state);
     return state.result;
 }

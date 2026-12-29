@@ -1,6 +1,5 @@
 package com.easyinject;
 
-import com.google.gson.JsonObject;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.Arrays;
@@ -12,64 +11,6 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class InstallerIoTest {
     @TempDir Path temp;
-
-    @Test void compactJsonChangesOnlyLauncherAndRoundTripsCommand() {
-        JsonObject root = InstanceJson.parse("{\"preLaunchCommand\":\"outside\",\"other\":{\"enableCommands\":false},\"launcher\":{\"preLaunchCommand\":\"old\",\"memory\":4096},\"name\":\"日本語\"}");
-        String command = "\"$INST_JAVA\" -jar \"$INST_DIR/a b.jar\" --prelaunch\\test\nnext";
-        JsonObject updated = InstanceJson.parse(InstanceJson.update(root, command));
-        assertEquals(command, InstanceJson.preLaunchCommand(updated));
-        assertEquals("outside", updated.get("preLaunchCommand").getAsString());
-        assertEquals(root.get("other"), updated.get("other"));
-        assertEquals(root.get("name"), updated.get("name"));
-        assertEquals(4096, updated.getAsJsonObject("launcher").get("memory").getAsInt());
-        assertEquals("old", InstanceJson.preLaunchCommand(root));
-        assertTrue(updated.getAsJsonObject("launcher").get("enableCommands").getAsBoolean());
-        assertEquals(updated, InstanceJson.parse(InstanceJson.update(updated, command)));
-    }
-
-    @Test void emptyOrMissingLauncherProducesValidJson() {
-        for (String text : Arrays.asList("{}", "{\"launcher\":{}}", "{\"launcher\":{\"preLaunchCommand\":null}}")) {
-            JsonObject root = InstanceJson.parse(InstanceJson.update(InstanceJson.parse(text), "hook"));
-            assertEquals("hook", InstanceJson.preLaunchCommand(root));
-        }
-    }
-
-    @Test void uninstallPreservesOtherHooksAndEnableFlag() {
-        JsonObject root = InstanceJson.parse("{\"launcher\":{\"enableCommands\":false,\"preLaunchCommand\":\"old\",\"postExitCommand\":\"keep\"}}");
-        JsonObject result = InstanceJson.parse(InstanceJson.update(root, ""));
-        assertFalse(result.getAsJsonObject("launcher").has("preLaunchCommand"));
-        assertFalse(result.getAsJsonObject("launcher").get("enableCommands").getAsBoolean());
-        assertEquals("keep", result.getAsJsonObject("launcher").get("postExitCommand").getAsString());
-        assertEquals(InstanceJson.parse("{}"), InstanceJson.parse(InstanceJson.update(InstanceJson.parse("{}"), "")));
-    }
-
-    @Test void uninstallGivesBackTheLaunchersGlobalCommands() {
-        JsonObject root = InstanceJson.parse("{\"launcher\":{\"postExitCommand\":\"\",\"wrapperCommand\":null}}");
-        JsonObject installed = InstanceJson.parse(InstanceJson.update(root, "hook"));
-        assertEquals(root, InstanceJson.parse(InstanceJson.update(installed, "")));
-        JsonObject noHook = InstanceJson.parse("{\"launcher\":{\"enableCommands\":true}}");
-        assertEquals(noHook, InstanceJson.parse(InstanceJson.update(noHook, "")));
-    }
-
-    @Test void modrinthHookSurvivesAMovedAppDirectory() {
-        java.io.File jar = temp.resolve("minecraft/Toolscreen.jar").toFile();
-        assertEquals("\"$INST_JAVA\" -jar \"$INST_DIR/minecraft/Toolscreen.jar\" --prelaunch",
-            Main.modrinthWrapperCommand(jar, "minecraft/Toolscreen.jar", true));
-        String absolute = Main.modrinthWrapperCommand(jar, "minecraft/Toolscreen.jar", false);
-        assertTrue(absolute.contains(jar.getAbsolutePath()) && !absolute.contains("$INST"), absolute);
-    }
-
-    @Test void onlyNewerModrinthDatabasesProveThatHookVariablesAreExpanded() throws Exception {
-        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
-             java.sql.Statement st = conn.createStatement()) {
-            assertFalse(Main.modrinthExpandsHookVariables(conn));
-            st.execute("CREATE TABLE _sqlx_migrations(version BIGINT PRIMARY KEY)");
-            st.execute("INSERT INTO _sqlx_migrations VALUES(20260611120000),(20260723120000)"); // 0.17.3
-            assertFalse(Main.modrinthExpandsHookVariables(conn));
-            st.execute("INSERT INTO _sqlx_migrations VALUES(20260805120000)"); // 0.18.0
-            assertTrue(Main.modrinthExpandsHookVariables(conn));
-        }
-    }
 
     @Test @EnabledOnOs(OS.WINDOWS) void copyWaitsForAnotherProcessToReleaseTheJar() throws Exception {
         Path from = Files.write(temp.resolve("new.jar"), new byte[]{2}), to = Files.write(temp.resolve("old.jar"), new byte[]{1});
@@ -86,7 +27,8 @@ class InstallerIoTest {
     @Test void malformedJsonIsRejected() {
         for (String value : Arrays.asList("[]", "null", "{", "{\"launcher\":null}", "{\"launcher\":[]}", "{\"launcher\":{},}", "{} junk"))
             assertThrows(RuntimeException.class, () -> InstanceJson.parse(value), value);
-        assertThrows(RuntimeException.class, () -> InstanceJson.preLaunchCommand(InstanceJson.parse("{\"launcher\":{\"preLaunchCommand\":123}}")));
+        assertThrows(RuntimeException.class, () -> InstanceJson.install(
+            InstanceJson.parse("{\"launcher\":{\"preLaunchCommand\":123}}"), null, "a", "Toolscreen"));
     }
 
     @Test void configWritesUnicodeAndLeavesOriginalOnFailure() throws Exception {

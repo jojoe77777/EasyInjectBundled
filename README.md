@@ -1,6 +1,6 @@
 # EasyInjectBundled
 
-EasyInjectBundled packages configured DLLs into complete Java and native Windows installers. Both installers copy themselves to a stable launcher filename, extract DLLs persistently, integrate with supported launchers, start the watcher, inject the DLLs, check for updates, and support uninstall.
+EasyInjectBundled packages configured DLLs into complete Java and native Windows installers. Both installers put the DLLs and `toolscreen-wrapper.exe` into one folder of the player and set that program as the wrapper command of an instance. It then runs `prelaunch.txt`, looks for an update and starts the game with the DLLs. Setups of older versions, whose pre-launch command starts a watcher that injects the DLLs, keep working.
 
 ## Build prerequisites
 
@@ -8,9 +8,9 @@ EasyInjectBundled packages configured DLLs into complete Java and native Windows
 - CMake 3.20 or newer, Visual Studio 2022 with the C++ workload, and a Windows SDK for EXEs.
 - PowerShell for packaging inspection tests.
 
-Configure `brand.name`, `brand.version`, and update URLs in `branding.properties`. Universal installers require `liblogger_x64.dll` and `liblogger_arm64.dll` in `src/main/resources/dlls`, plus `Toolscreen_x64.dll` and `Toolscreen_arm64.dll` in `custom-dlls`. Other custom DLL and Vulkan support files also belong in `custom-dlls`.
+Configure `brand.name`, `brand.version`, and update URLs in `branding.properties`. Universal installers require `liblogger_x64.dll` and `liblogger_arm64.dll` in `src/main/resources/dlls`, plus `Toolscreen_x64.dll` and `Toolscreen_arm64.dll` in `custom-dlls`. Other custom DLL and Vulkan support files also belong in `custom-dlls`. `custom-wrapper/toolscreen-wrapper.exe` is the x64 wrapper from the Toolscreen repository, which also starts ARM64 Java.
 
-Both architectures are packaged into each installer. At runtime EasyInject extracts only the payload matching the JVM architecture, installs the selected Toolscreen payload as `Toolscreen.dll`, and uses its matching `liblogger_<arch>.dll`. Both Windows x86-64 and ARM64 SQLite JNI libraries remain in the JARs for the same reason.
+Both architectures are packaged into each installer, and an installation writes both. For setups with the old pre-launch command, EasyInject extracts only the payload matching the JVM architecture, installs the selected Toolscreen payload as `Toolscreen.dll`, and uses its matching `liblogger_<arch>.dll`. Both Windows x86-64 and ARM64 SQLite JNI libraries remain in the JARs for the same reason.
 
 ### macOS
 
@@ -23,29 +23,61 @@ launcher workflows without requiring Java to run the installer:
 
 | Launcher | Native setup behavior |
 | --- | --- |
-| Prism / MultiMC | Install and repair the command in `[General]`, overwriting any existing command; restart the launcher after setup |
-| ATLauncher | Wait for the launcher to close, update only its launcher JSON settings, and overwrite any existing command |
-| Modrinth | Detect default/custom profile directories, update legacy or current SQLite/JSONB hooks, overwrite any existing pre-launch hook, preserve unrelated overrides, and uninstall the hook |
+| Prism / MultiMC | Set the wrapper command in `[General]`, and copy the commands from the launcher settings if the instance used those; restart the launcher after setup |
+| ATLauncher | Wait for the launcher to close and set the wrapper command in its launcher JSON settings, before `%command%` if the player's command has that |
+| Modrinth | Detect default/custom profile directories, set the wrapper hook in legacy or current SQLite/JSONB settings, preserve unrelated overrides, and refuse sandboxed instances, which Modrinth App does not start with a wrapper |
 | MCSR Launcher | Detect managed instances before copying files and direct the user to the launcher's built-in ToolScreen option |
+
+The installer keeps a wrapper command of the player and puts its own last, so that Java follows directly. It removes the
+pre-launch command of older versions and leaves any other pre-launch command alone. Uninstalling removes only its own
+commands. If the player has turned the commands off in ATLauncher, the installation hides them and keeps the old file as
+`instance.json.before-toolscreen`, from which the uninstallation restores them. The shared code for this is in `common/wrapper_command.h`, `common/instance_cfg.h`, `common/instance_json.h` and
+`common/modrinth.h`; the JAR writes the same values.
+
+## The wrapper folder
+
+`%USERPROFILE%\.config\<brand>\dlls\wrapper` belongs to all instances:
+
+| File | |
+| --- | --- |
+| `toolscreen-wrapper.exe` | The wrapper command of the launchers |
+| `<brand>.exe` or `<brand>.jar` | A copy of the installer that installed last |
+| `x64`, `arm64` | `Toolscreen.dll`, `liblogger_<arch>.dll` and the Vulkan layer manifest |
+| `run\<process id of the wrapper>` | The files of one launch, such as a downloaded update. The wrapper deletes it before the game starts |
+| `no-update-check` | Create this file to turn the update check off. `TOOLSCREEN_NO_UPDATE=1` does the same |
+
+The wrapper starts the copy of the installer with two options, which are not for players:
+
+- `--before-launch <process id>` runs `prelaunch.txt` of the instance and asks about an update. It ends with 0 to go on, with
+  20 if an update is in `run\<process id>\update`, and with 21 if a line of `prelaunch.txt` failed, which stops the launch. In
+  Modrinth App, which ends a launch after 120 seconds, `prelaunch.txt`, the question and the download have 90 seconds
+  together. With less than 20 seconds left after `prelaunch.txt`, it does not look for an update.
+- `--install-files` puts the bundled files and the program itself into the folder and shows no window. A running EXE or a
+  loaded DLL is renamed to `<name>.old-<number>`, and a later installation deletes it. If a file cannot be replaced, all files
+  stay as they were.
+
+If you share an instance, the other player has to run the installer in it too, or has to remove the wrapper command. If you
+delete `%USERPROFILE%\.config\<brand>`, run the installer again for one instance.
 
 Modrinth database access uses the vendored, statically linked SQLite library.
 It does not require a SQLite executable, DLL, or JVM.
 
 ## Running your own commands before launch
 
-Installing overwrites the launcher's pre-launch command. To run your own commands,
-add them to `prelaunch.txt` in the instance folder, one per line. The installer
+The pre-launch command of the launcher is free for your own command. You can also add
+commands to `prelaunch.txt` in the instance folder, one per line. The installer
 creates an empty file if there isn't one. Both the JAR and the EXE run the lines in
-order from the instance folder before checking for updates and starting the watcher,
-skip blank lines and lines starting with `#`, `;`, or `//`, and stop the launch if a
-command fails. No launch argument can add commands.
+order from the instance folder before checking for updates, skip blank lines and lines
+starting with `#`, `;`, or `//`, and stop the launch if a command fails. No launch
+argument can add commands.
 
 The legacy lite native frontend shares these launcher features and also offers
 uninstall. Its omission of automatic Defender configuration is intentional.
 
 ## Native watcher
 
-The native watcher recognizes vanilla, Fabric, Quilt, Forge, Prism and MultiMC
+Only setups with the pre-launch command of older versions (`--prelaunch`) and MCSR Launcher use the watcher. Where the
+instance has the wrapper command too, `--prelaunch` does nothing. The native watcher recognizes vanilla, Fabric, Quilt, Forge, Prism and MultiMC
 entry points and still verifies the target instance directory and leaf JVM before
 injection. One x64 EXE serves both architectures: on ARM64 Windows 11 it runs
 under emulation, reads the JVM's machine type, and injects the matching DLLs. For
@@ -83,14 +115,14 @@ For brand `Toolscreen` and version `1.5.0`, a full build produces:
 - `exe/build/Release/Toolscreen-1.5.0-double-click-me-reduced-av-heuristics.exe`
 - `toolscreen-installer-exe/build/Release/toolscreen-downloader.exe` (existing compatibility downloader)
 
-The compatibility filenames, Maven package behavior, `EasyInjectExe` target, stable installed names (`<brand>.jar` and `<brand>.exe`), configuration locations, file formats, and runtime policy are unchanged.
+The compatibility filenames, Maven package behavior, `EasyInjectExe` target, stable installed names (`<brand>.jar` and `<brand>.exe`), configuration locations, file formats, and runtime policy are unchanged. An EXE or JAR in the instance folder is only replaced if a setup of an older version has one there.
 
 The reduced-heuristics artifacts are complete installers, not downloaders. They retain DLL/support-resource extraction; the `VirtualAllocEx` → `WriteProcessMemory` → `CreateRemoteThread` → `LoadLibraryW` injection sequence; Prism, MultiMC, ATLauncher, MCSRLauncher, and Modrinth integration; `prelaunch.txt` commands; watcher startup; updates; prompts and exit semantics; and uninstall. The difference is a compile-time security policy:
 
 - Injection requests only `PROCESS_CREATE_THREAD`, `PROCESS_QUERY_INFORMATION`, `PROCESS_VM_OPERATION`, `PROCESS_VM_WRITE`, and `PROCESS_VM_READ`.
-- Only the exact persistent `<config>/<brand>/dlls` directory can be proposed for a Defender exclusion. The installer JAR/EXE is never excluded.
+- Only the exact persistent `<config>/<brand>/dlls` directory can be proposed for a Defender exclusion. This is now the same in the compatibility variant.
 - The elevated helper validates that exact directory, uses `Add-MpPreference`, verifies the resulting preference, and reports failure.
-- Compatibility-only Defender registry mutation, installer-file exclusion, and PowerShell execution-policy bypass code is removed before the reduced Java source is compiled and is excluded by the native compile definition `EASYINJECT_REDUCED_AV_HEURISTICS=1`.
+- Compatibility-only Defender registry mutation and PowerShell execution-policy bypass code is removed before the reduced Java source is compiled and is excluded by the native compile definition `EASYINJECT_REDUCED_AV_HEURISTICS=1`.
 
 DLL injection remains behavior commonly associated with malware. The reduced policy can lower avoidable heuristic signals, but antivirus detections are still possible and no detection count or clean result is guaranteed.
 
@@ -126,13 +158,11 @@ The reduced artifacts use the same ordinary JAR/PE formats, branding resource, i
 
 ## Launcher setup
 
-For manual MultiMC/Prism setup, set the pre-launch command in **Settings → Custom Commands**:
+Place an installer in the instance folder and double-click it. For a manual setup, install one instance that way and use the same wrapper command for the others (**Settings → Custom Commands** in Prism and MultiMC):
 
 ```text
-$INST_JAVA -jar EasyInjectBundled-1.0.jar
+"C:/Users/<name>/.config/<brand>/dlls/wrapper/toolscreen-wrapper.exe"
 ```
-
-For Modrinth, place an installer in the instance profile folder and double-click it. The installer writes the pre-launch hook into that profile's `app.db`.
 
 ## Font
 

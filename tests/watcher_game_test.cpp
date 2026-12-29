@@ -330,8 +330,8 @@ int main() {
     LocalFree(argv);
 
     g_projectName = "EasyInject-watcher-test-" + std::to_string(GetCurrentProcessId());
-    const auto profileFolder = getPreferredPersistentDllDir().parent_path();
     const auto root = fs::temp_directory_path() / (L"EasyInject watcher \u914d " + std::to_wstring(GetCurrentProcessId()));
+    SetEnvironmentVariableW(L"EASYINJECT_TEST_PROFILE", (root / L"profile").c_str());
     job = createJob();
     int status = 0;
     const std::pair<const char *, void (*)(const fs::path &)> tests[] = {
@@ -353,8 +353,7 @@ int main() {
     waitFor([&] {
         std::error_code ignored;
         fs::remove_all(root, ignored);
-        fs::remove_all(profileFolder, ignored);
-        return !fs::exists(root, ignored) && !fs::exists(profileFolder, ignored);
+        return !fs::exists(root, ignored);
     });
     return status;
 }

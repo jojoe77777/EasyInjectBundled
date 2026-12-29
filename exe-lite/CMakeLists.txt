@@ -27,6 +27,12 @@ if(NOT EXISTS "${BRANDING_FILE}")
     message(FATAL_ERROR "branding.properties not found: ${BRANDING_FILE}")
 endif()
 
+# Starts the game for the launcher. It is not a DLL, so nothing injects it.
+set(WRAPPER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../custom-wrapper/toolscreen-wrapper.exe")
+if(NOT EXISTS "${WRAPPER_FILE}")
+    message(FATAL_ERROR "Missing ${WRAPPER_FILE}")
+endif()
+
 foreach(_logger IN LISTS LOGGER_DLL_FILES)
     if(NOT EXISTS "${_logger}")
         message(FATAL_ERROR "Required logger missing: ${_logger}")
@@ -65,6 +71,7 @@ endforeach()
 foreach(_support IN LISTS CUSTOM_SUPPORT_FILES)
     append_embed_dll("${_support}")
 endforeach()
+append_embed_dll("${WRAPPER_FILE}")
 
 set(EMBED_DLL_INDEX_FILE "${CMAKE_CURRENT_BINARY_DIR}/embedded_dll_index.txt")
 set(EMBED_DLL_RESOURCE_LINES "")

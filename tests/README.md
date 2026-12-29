@@ -18,7 +18,9 @@ For native ARM64 validation, configure a separate build directory with `-A ARM64
 and run all generated test EXEs on ARM64 Windows. Cross-compilation alone does
 not test the Windows file and process APIs on the target architecture.
 
-Coverage includes INI section placement and repair, compact/empty/malformed
+Coverage includes INI section placement and repair, the values of Prism and MultiMC,
+wrapper commands with and without a command of the player or of the launcher's settings,
+upgrades from the pre-launch command of older versions, compact/empty/malformed
 ATLauncher JSON, unrelated settings, reinstall and uninstall, Unicode paths,
 read-only files, failed atomic replacements, temporary-file cleanup, large
 subprocess output, exit codes, and real subprocess timeouts. Windows-specific
@@ -37,12 +39,22 @@ replaces a window. The other tests have no embedded fonts, so their windows use 
 
 The launcher parity suite uses real SQLite databases, including both Modrinth
 schemas, JSONB overrides, WAL mode, custom and Unicode paths, a held writer lock,
-missing profiles, malformed overrides, and overwriting existing hooks. It verifies rollback
-and preservation of unrelated settings during install, reinstall, and uninstall.
+missing profiles, malformed overrides, sandboxed instances, and hooks of the player. It verifies
+rollback and preservation of unrelated settings during install, reinstall, and uninstall. With any
+argument, the test program prints the values for each launcher, which the JAR has to write too.
+
+The payload suite also installs into a wrapper folder whose wrapper runs and whose DLL is loaded,
+undoes an installation that fails in the middle, starts four installations at once, and checks that the
+old wrapper stays in place while another program holds the new one.
 
 The three native frontend suites compile the actual compatibility, reduced, and
-lite installer code. They exercise overwriting an existing command, reinstalling,
-and the Modrinth install/uninstall dialogs on private desktops, and start real child
+lite installer code. With copies of the test program that have stand-ins for the bundled files,
+they install, reinstall, upgrade and uninstall in Prism, ATLauncher and Modrinth instances on a
+private desktop. They run what the wrapper starts: `--before-launch` with a `prelaunch.txt` that
+works and one that fails, with an update from a local HTTP server, with two launches that download
+it at the same time and with the time limit for Modrinth App, and `--install-files` while a wrapper
+and a DLL are in use. They also check what is left in the files of an instance that was imported into
+MultiMC and of an ATLauncher instance whose commands are turned off. They start real child
 processes to verify `prelaunch.txt` quoting, command order, failure handling, and
 that the removed `--run-prelaunch-chain` flags are ignored. They also run a full
 update against a local HTTP server, replace a running EXE, start the watcher in
@@ -51,15 +63,13 @@ waiting. They run the installer in folders it cannot use and check that nothing 
 copied there, match game folders through a junction, and uninstall while a stand-in launcher is open.
 The stand-in has its own EXE name, so a real Prism or MultiMC is not closed. They leave
 a stand-in for ATLauncher open, uninstall while `instance.cfg` is in use, and go through all
-Windows Defender windows without changing an exclusion. The update
-and reinstall tests briefly create the folders `EasyInject-update-test-<pid>` and
-`EasyInjectBundled` in `%USERPROFILE%\.config`. These local tests do not claim to replace a live launcher/game test on ARM64.
+Windows Defender windows without changing an exclusion. The variable `EASYINJECT_TEST_PROFILE`,
+which only test builds read, keeps all files out of `%USERPROFILE%`. These local tests do not claim to replace a live launcher/game test on ARM64.
 
 The watcher game suites run the real watcher against copies of the test program named
 `java.exe` that only wait, with two system DLLs as the payload. They cover an older game that
 still runs, helper processes, a restarted game, files that change during the wait, a missing
 DLL, 32-bit Java, a JAR watcher that takes over, and the log kept from the previous launch.
-They briefly create the folder `EasyInject-watcher-test-<pid>` in `%USERPROFILE%\.config`.
 
 After packaging, run `verify-packaging.ps1` against the compatibility and reduced
 JARs/EXEs. Installer GUI validation should also use a backed-up instance: install,

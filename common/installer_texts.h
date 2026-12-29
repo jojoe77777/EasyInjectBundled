@@ -1,6 +1,7 @@
 #pragma once
 #include "config_file.h"
 #include "installer_window.h"
+#include "wrapper_command.h"
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -43,9 +44,9 @@ enum Answer {
 
 // Why something could not be installed or uninstalled.
 struct Failure {
-    enum class Reason { Other, File, Launcher, Modrinth };
+    enum class Reason { Other, File, Launcher, Modrinth, Sandbox, WrapperScript, SpaceInPath, DollarInPath };
     Reason reason = Reason::Other;
-    std::wstring detail; // The path of the file, the name of the launcher, or what went wrong.
+    std::wstring detail; // The path of the file or folder, the name of the launcher, or what went wrong.
 };
 
 // UTF-8, or the ANSI code page that Windows uses in its error messages.
@@ -65,6 +66,14 @@ inline Failure cannotAccess(const std::filesystem::path& file) { return {Failure
 
 // A full disk and the like are not solved by closing a program, so they are shown as they are.
 inline Failure failureOf(const std::exception& exception) {
+    if (const auto* error = dynamic_cast<const WrapperCommand::Unsupported*>(&exception)) {
+        using Problem = WrapperCommand::Unsupported::Problem;
+        const auto reason = error->problem == Problem::Sandbox  ? Failure::Reason::Sandbox
+                            : error->problem == Problem::Script ? Failure::Reason::WrapperScript
+                            : error->problem == Problem::Space  ? Failure::Reason::SpaceInPath
+                                                                : Failure::Reason::DollarInPath;
+        return {reason, decode(error->what())};
+    }
     if (const auto* error = dynamic_cast<const ConfigFile::Error*>(&exception))
         if (ConfigFile::isInUse(error->code)) return cannotAccess(error->file);
     if (const auto* error = dynamic_cast<const std::filesystem::filesystem_error*>(&exception))
@@ -147,6 +156,20 @@ inline std::vector<Block> failureBlocks(const Brand& brand, const Failure& failu
                  {{failure.detail + L" did not close. Close the launcher, then try the " + brand.name + L" installation again."}}}};
     case Failure::Reason::Modrinth:
         return {{Kind::Text, {{brand.name + L" could not read this instance from Modrinth App."}}}, {Kind::Path, {{failure.detail}}}};
+    case Failure::Reason::Sandbox:
+        return {{Kind::Text,
+                 {{L"Modrinth App runs this instance in a sandbox, and " + brand.name +
+                   L" can\u2019t load there. Turn off sandboxing for this instance, then try again."}}}};
+    case Failure::Reason::WrapperScript:
+        return {{Kind::Text,
+                 {{L"The wrapper command in ATLauncher contains %\"command\"%, and " + brand.name +
+                   L" can\u2019t be combined with it. Remove that command, then try again."}}}};
+    case Failure::Reason::SpaceInPath:
+        return {{Kind::Text, {{L"ATLauncher can\u2019t use the folder of " + brand.name + L", because its path has a space:"}}},
+                {Kind::Path, {{failure.detail}}}};
+    case Failure::Reason::DollarInPath:
+        return {{Kind::Text, {{L"The launcher can\u2019t use the folder of " + brand.name + L", because its path has a $:"}}},
+                {Kind::Path, {{failure.detail}}}};
     default: return {{Kind::Text, {{L"Something went wrong: " + failure.detail}}}};
     }
 }
@@ -169,37 +192,28 @@ inline Content uninstalled(const Brand& brand, const std::filesystem::path& inst
 
 // ---- Windows Defender -----------------------------------------------------------------------------------------------
 
-struct Exclusions {
-    std::filesystem::path folder;
-    std::filesystem::path file; // Empty in the variant that adds only the folder.
-};
-inline Block exclusionRows(const Exclusions& exclusions) {
-    Block rows{Kind::Rows, {{L"Folder"}, {exclusions.folder.wstring(), true}}};
-    if (!exclusions.file.empty()) rows.spans.insert(rows.spans.end(), {{L"File"}, {exclusions.file.wstring(), true}});
-    return rows;
-}
+inline Block exclusionRow(const std::filesystem::path& folder) { return {Kind::Rows, {{L"Folder"}, {folder.wstring(), true}}}; }
 
-inline Content defender(const Brand& brand, const Exclusions& exclusions) {
+inline Content defender(const Brand& brand, const std::filesystem::path& folder) {
     return content(brand, Icon::Shield, L"Allow " + brand.name + L" in Windows Defender",
                    {{Kind::Text,
                      {{brand.name +
-                       L" uses DLL injection to load into Minecraft, but antivirus programs treat this as suspicious behaviour. To "
+                       L" loads its own DLLs into Minecraft, but antivirus programs treat this as suspicious behaviour. To "
                        L"prevent Windows Defender from deleting your " +
                        brand.name + L" files, click \"Add exclusions\", then allow the administrator prompt that pops up."}}},
-                    exclusionRows(exclusions)},
+                    exclusionRow(folder)},
                    {link(Exit, L"Exit"), go(AddExclusions, L"Add exclusions"), plain(Skip, L"Skip")}, Exit, AddExclusions);
 }
 
-inline Content defenderManual(const Brand& brand, const Exclusions& exclusions) {
+inline Content defenderManual(const Brand& brand, const std::filesystem::path& folder) {
     auto openSecurity = plain(OpenWindowsSecurity, L"Open Windows Security");
     openSecurity.opens = L"windowsdefender://threat";
     return content(brand, Icon::Shield, L"Add the exclusions yourself",
                    {{Kind::Text,
                      {{brand.name +
                        L" could not add the exclusions. In Windows Security, go to Virus & threat protection > Manage settings > Add or "
-                       L"remove exclusions, and add " +
-                       (exclusions.file.empty() ? L"this entry:" : L"these two entries:")}}},
-                    exclusionRows(exclusions),
+                       L"remove exclusions, and add this entry:"}}},
+                    exclusionRow(folder),
                     {Kind::Small, {{L"On a work or school PC, only your administrator may be able to do this."}}}},
                    {link(Skip, L"Skip"), link(Exit, L"Exit"), openSecurity, plain(TryAgain, L"Try again"),
                     go(ExclusionsAdded, L"I\u2019ve added them")},

@@ -56,12 +56,16 @@ import java.nio.file.StandardOpenOption;
 /**
  * EasyInjectBundled - Java DLL Injector with Embedded DLLs
  * 
- * This version embeds all DLLs inside the JAR at build time.
- * At runtime, it extracts them to %USERPROFILE%/.config/<brand>/dlls and injects them.
+ * A double-click installs: the embedded files go to %USERPROFILE%/.config/<brand>/dlls/wrapper, and the launcher gets a
+ * wrapper command that starts the game with the DLLs (see WrapperFiles and WrapperSetup).
  * The <brand> folder name is derived from branding.properties (brand.name).
- * 
- * Two-phase execution model:
- * - Launcher Mode (default): Spawns watcher process and exits immediately with code 0
+ *
+ * The wrapper runs the installed JAR:
+ * - --before-launch <process ID of the wrapper>: prelaunch.txt and the search for an update (see WrapperLaunch)
+ * - --install-files: an update installs itself without a window
+ *
+ * Setups of older versions have a pre-launch command instead, and extract the DLLs to %USERPROFILE%/.config/<brand>/dlls:
+ * - Launcher Mode (--prelaunch, or INST_ID): Spawns watcher process and exits immediately with code 0
  * - Watcher Mode (--watcher): Polls for the Minecraft JVM and injects DLLs as
  *   soon as it is identified, before native graphics initialization can race
  *   ahead of the injector.
@@ -78,10 +82,9 @@ public class Main {
     private static final String STARTED_ARG = "--started";
     private static final String INFO_ARG = "--info";
     private static final String PRELAUNCH_ARG = "--prelaunch";
+    private static final String BEFORE_LAUNCH_ARG = "--before-launch";
+    private static final String INSTALL_FILES_ARG = "--install-files";
     private static final String DEFENDER_ELEVATED_ENSURE_ARG = "--defender-elevated-ensure";
-    // <compatibility-policy>
-    private static final String DEFENDER_ELEVATED_SELFJAR_ARG = "--defender-elevated-selfjar";
-    // </compatibility-policy>
     private static final String DEFENDER_ELEVATED_OUT_ARG = "--defender-elevated-out";
     private static final String DLL_RESOURCE_PATH = "dlls/";
     private static final String PAYLOAD_ARCH = payloadArchitectureFor(System.getProperty("os.arch", ""));
@@ -176,6 +179,10 @@ public class Main {
         } else if (hasArgument(args, WATCHER_ARG)) {
             System.exit(runWatcherMode(ProcessUtils.ProcessIdentity.parse(getArgumentValue(args, LAUNCHER_ARG)),
                 parseLaunchTime(getArgumentValue(args, STARTED_ARG))));
+        } else if (hasArgument(args, BEFORE_LAUNCH_ARG)) {
+            System.exit(runBeforeLaunchMode(getArgumentValue(args, BEFORE_LAUNCH_ARG)));
+        } else if (hasArgument(args, INSTALL_FILES_ARG)) {
+            System.exit(runInstallFilesMode());
         } else {
             // Check if running from pre-launch (has --prelaunch flag or INST_ID env var) or double-clicked
             String instId = System.getenv("INST_ID");
@@ -258,106 +265,86 @@ public class Main {
         return jarPath;
     }
 
-    /**
-     * Prism and MultiMC run the command in the game folder, which is directly inside the instance folder. A path
-     * from there keeps working when the instance folder gets a name that java.exe cannot read.
-     */
-    static String preLaunchCommandCfg(String jarRelativePath) {
-        return "\\\"$INST_JAVA\\\" -jar \\\"../" + jarRelativePath + "\\\"";
-    }
-
-    /**
-     * Handle double-click: look for instance.cfg (MultiMC/Prism) or instance.json (ATLauncher)
-     * and install PreLaunchCommand.
-     */
+    /** Handle double-click: install into the instance that the JAR is in. */
     private static int showDoubleClickWarning() {
         if (isMcsrLauncherInstance(resolveInstanceDirFromJar())) {
             windows().mcsrLauncher().show();
             return 1;
         }
 
-        // Get the actual JAR file and its directory. We must be able to create a stable jar copy.
-        File jarFile = null;
-        try {
-            File file = new File(getJarPath());
-            if (file.isFile()) {
-                jarFile = file;
-            }
-        } catch (Exception e) {
-            // Reported below
-        }
+        File jarFile = getJarFileOrNull();
         File jarDir = jarFile != null ? jarFile.getParentFile() : null;
         if (jarDir == null) {
             showFailedWindow(Failure.other("The path of this JAR file was not found."));
             return 1;
         }
 
-        // For launcher integration, always install/run via a stable filename:
-        // <brand>.jar in the same folder as the current jar.
-        // This keeps the MultiMC/Prism PreLaunchCommand stable across updates.
-        File stableJar = new File(jarDir, getStableSelfJarFileName());
-        boolean isStableJar = stableJar.getAbsolutePath().equalsIgnoreCase(jarFile.getAbsolutePath());
-        String jarFilename = isStableJar ? jarFile.getName() : stableJar.getName();
-
         File instanceDir = instanceRootFor(jarDir);
-        ModrinthDetection modrinthDetection = detectModrinthInstance(jarDir);
+        ModrinthApp.Detection modrinth = ModrinthApp.detect(jarDir, PROJECT_NAME);
+        WrapperSetup setup = modrinth.instance != null ? modrinth.instance
+            : WrapperSetup.find(instanceDir, PROJECT_NAME, Main::closeLaunchersBeforeChange,
+                installing -> AtLauncherSupport.ensureClosedInteractive(windows(), installing));
 
-        // Outside an instance there is nothing to install. A JAR copied here earlier is still replaced, because
-        // the user may have set up its launcher by hand.
-        if (modrinthDetection.instance != null || hasSupportedConfig(instanceDir) || (!isStableJar && stableJar.isFile())) {
+        // Older versions made a copy with this name for their pre-launch command. It is still replaced, also outside an
+        // instance, because the user may have set up a launcher by hand. It comes first, because it works without the wrapper.
+        File oldJar = new File(jarDir, getStableSelfJarFileName());
+        boolean replaceOldJar = oldJar.isFile() && !oldJar.getAbsolutePath().equalsIgnoreCase(jarFile.getAbsolutePath());
+        if (setup != null || replaceOldJar) {
             // If the user double-clicks the JAR, start with a clean log for easier troubleshooting.
             resetLogFilesForStartup();
-            takeWatcherTurn();
-
-            if (!isStableJar) {
-                try {
-                    copyWithRetry(jarFile.toPath(), stableJar.toPath());
-                } catch (Throwable copyErr) {
-                    // If we can't create the stable jar, don't install a broken prelaunch command.
-                    showFailedWindow(Failure.of(copyErr, stableJar));
-                    return 1;
-                }
+            takeWatcherTurn(resolveInstanceRootDir());
+        }
+        if (replaceOldJar) {
+            try {
+                copyWithRetry(jarFile.toPath(), oldJar.toPath());
+            } catch (Throwable copyErr) {
+                showFailedWindow(Failure.of(copyErr, oldJar));
+                return 1;
             }
+        }
 
+        File wrapperFolder = WrapperFiles.folder(jarFile);
+        if (setup != null && !wrapperFolder.isDirectory() && !wrapperFolder.mkdirs()) {
+            showFailedWindow(Failure.other("The folder " + wrapperFolder.getAbsolutePath() + " could not be created."));
+            return 1;
+        }
+        Failure problem = setup != null ? setup.findProblem(wrapperFolder) : null;
+        if (problem != null) {
+            showFailedWindow(problem);
+            return 1;
+        }
+
+        if (setup != null || replaceOldJar) {
             // Prepare persistent DLL directory + Defender exclusion (may trigger UAC)
-            // This must be based on the stable launcher jar (e.g. Toolscreen.jar).
-            prepareDllFolderAndDefenderExclusionForInstall(stableJar);
+            prepareDllFolderAndDefenderExclusionForInstall();
         }
 
-        String jarRelativePath = (instanceDir.equals(jarDir) ? "" : jarDir.getName() + "/") + jarFilename;
-        String prelaunchCommandAtLauncher = "\"$INST_JAVA\" -jar \"$INST_DIR/" + jarRelativePath + "\"";
-
-        if (modrinthDetection.error != null) {
-            // Same as the native installer: a database we could not read means we cannot tell whether this
-            // is a Modrinth instance, so report the error instead of falling through to "no instance found".
-            showFailedWindow(Failure.modrinth(modrinthDetection.error));
+        if (setup == null) {
+            if (modrinth.error != null) {
+                // Same as the native installer: a database we could not read means we cannot tell whether this
+                // is a Modrinth instance, so report the error instead of falling through to "no instance found".
+                showFailedWindow(Failure.modrinth(modrinth.error));
+            } else {
+                // Of the launchers with an instance.json, only GDLauncher is turned away.
+                (new File(instanceDir, "instance.json").isFile() ? windows().gdLauncher() : windows().setup()).show();
+            }
             return 1;
         }
-        ModrinthInstance modrinth = modrinthDetection.instance;
-        if (modrinth != null) {
-            InstallResult result = installForModrinthProfile(stableJar, jarRelativePath, modrinth);
-            return finishInstall(result, instanceDir, jarDir, () -> clearModrinthPreLaunchHook(modrinth));
-        }
 
-        File instanceCfg = new File(instanceDir, "instance.cfg");
-        File instanceJson = new File(instanceDir, "instance.json");
-
-        if (instanceCfg.isFile()) {
-            InstallResult result = installPreLaunchCommand(instanceCfg, preLaunchCommandCfg(jarRelativePath));
-            return finishInstall(result, instanceDir, jarDir, () -> installPreLaunchCommand(instanceCfg, ""));
-        } else if (hasSupportedConfig(instanceDir)) {
-            InstallResult result = installPreLaunchCommandJson(instanceJson, prelaunchCommandAtLauncher + " " + PRELAUNCH_ARG);
-            return finishInstall(result, instanceDir, jarDir, () -> installPreLaunchCommandJson(instanceJson, ""));
-        } else {
-            // Of the launchers with an instance.json, only GDLauncher is turned away.
-            (instanceJson.isFile() ? windows().gdLauncher() : windows().setup()).show();
+        try {
+            WrapperFiles.installBundled(wrapperFolder, jarFile, getStableSelfJarFileName());
+        } catch (WrapperFiles.Problem e) {
+            showFailedWindow(Failure.of(e.getCause(), e.file));
+            return 1;
+        } catch (IOException | RuntimeException e) {
+            showFailedWindow(Failure.other(InstallerWindows.reason(e)));
             return 1;
         }
+        return finishInstall(setup.install(wrapperFolder), instanceDir, jarDir, setup);
     }
 
     /** Returns the exit code. */
-    private static int finishInstall(InstallResult result, File instanceDir, File jarDir,
-                                     java.util.function.Supplier<InstallResult> uninstaller) {
+    private static int finishInstall(WrapperSetup.Result result, File instanceDir, File jarDir, WrapperSetup setup) {
         if (!result.success) {
             if (result.failure != null) {
                 showFailedWindow(result.failure);
@@ -371,7 +358,7 @@ public class Main {
             if (windows.uninstallQuestion(instanceDir).show() != Answer.UNINSTALL) {
                 continue;
             }
-            InstallResult uninstalled = uninstaller.get();
+            WrapperSetup.Result uninstalled = setup.uninstall();
             if (uninstalled.success) {
                 windows.uninstalled(instanceDir).show();
                 break;
@@ -384,134 +371,50 @@ public class Main {
         return 0;
     }
 
+    /** toolscreen-wrapper.exe runs this before each launch, with its process ID. Must not print arguments or the environment. */
+    private static int runBeforeLaunchMode(String wrapperId) {
+        long start = System.nanoTime();
+        File jarFile = getJarFileOrNull();
+        if (jarFile == null) {
+            return WrapperLaunch.CONTINUE;
+        }
+        File instance = WrapperLaunch.instanceFolder(System.getenv("INST_DIR"), new File(System.getProperty("user.dir")));
+        File log = new File(instance, LOG_FILE);
+        keepOldLog(log);
+        truncateFileBestEffort(log);
+        launcherLog(log, "[" + PROJECT_NAME + "] " + PROJECT_NAME + " " + VERSION + ", started by " + WrapperCommand.FILE_NAME);
+        // A watcher of an old setup would load the DLLs a second time.
+        takeWatcherTurn(instance);
+        return WrapperLaunch.run(PROJECT_NAME, VERSION, jarFile, instance, wrapperId, start, message -> launcherLog(log, message));
+    }
+
+    /** toolscreen-wrapper.exe runs this for an update that the helper of a launch downloaded. */
+    private static int runInstallFilesMode() {
+        try {
+            File jarFile = getJarFileOrNull();
+            if (jarFile == null) {
+                throw new IOException("The path of this JAR file was not found.");
+            }
+            WrapperFiles.installBundled(WrapperFiles.folder(jarFile), jarFile, getStableSelfJarFileName());
+            return 0;
+        } catch (IOException | RuntimeException e) {
+            System.err.println("[" + PROJECT_NAME + "] " + (e instanceof WrapperFiles.Problem ? "Could not replace "
+                + ((WrapperFiles.Problem) e).file + ": " + e.getMessage() : InstallerWindows.reason(e)));
+            return 1;
+        }
+    }
+
+    private static File getJarFileOrNull() {
+        String path = safeGetJarPathOrNull();
+        return path != null && new File(path).isFile() ? new File(path) : null;
+    }
+
     private static void showFailedWindow(Failure failure) {
         windows().failed(failure).show();
         restartSavedLaunchersAfterConfirmation();
     }
 
-    private static class ModrinthInstance {
-        final String profilePath;
-        final File dbFile;
-        ModrinthInstance(String profilePath, File dbFile) {
-            this.profilePath = profilePath;
-            this.dbFile = dbFile;
-        }
-    }
-
-    /** The detected instance, or the last database error when no candidate database held the profile. */
-    private static class ModrinthDetection {
-        final ModrinthInstance instance;
-        final String error;
-        ModrinthDetection(ModrinthInstance instance, String error) {
-            this.instance = instance;
-            this.error = error;
-        }
-    }
-
-    /**
-     * The current Modrinth database stores launch overrides as JSON, keyed by
-     * instance id. Keep the parsed object so changing the pre-launch hook does
-     * not discard the user's other per-instance launch settings.
-     */
-    private static class ModrinthHook {
-        final boolean currentSchema;
-        final String instanceId;
-        final JsonObject overrides;
-
-        ModrinthHook(boolean currentSchema, String instanceId, JsonObject overrides) {
-            this.currentSchema = currentSchema;
-            this.instanceId = instanceId;
-            this.overrides = overrides;
-        }
-    }
-
-    @FunctionalInterface
-    private interface ModrinthSqlOp {
-        InstallResult run(java.sql.Connection conn) throws java.sql.SQLException;
-    }
-
-    private static ModrinthDetection detectModrinthInstance(File jarDir) {
-        ModrinthDetection none = new ModrinthDetection(null, null);
-        if (jarDir == null) return none;
-        File dir = instanceRootFor(canonicalize(jarDir));
-
-        File profilesDir = dir.getParentFile();
-        if (profilesDir == null || !profilesDir.getName().equals("profiles")) return none;
-
-        String profilePath = dir.getName();
-        String error = null;
-        for (File dbFile : findModrinthDatabaseCandidates(profilesDir)) {
-            try {
-                if (modrinthDatabaseContainsProfile(dbFile, profilePath)) {
-                    return new ModrinthDetection(new ModrinthInstance(profilePath, dbFile), null);
-                }
-            } catch (Throwable t) {
-                // UnsatisfiedLinkError from the SQLite natives is an Error, not an Exception.
-                error = "Cannot read Modrinth database " + dbFile.getAbsolutePath() + ": " + describeThrowable(t);
-                log("[" + PROJECT_NAME + "] " + error);
-            }
-        }
-        return new ModrinthDetection(null, error);
-    }
-
-    /**
-     * Modrinth normally keeps app.db alongside profiles, but its custom data
-     * directory setting moves profiles without moving the settings database.
-     * These candidates mirror Modrinth's current Windows settings directory.
-     */
-    private static List<File> findModrinthDatabaseCandidates(File profilesDir) {
-        Map<String, File> candidates = new LinkedHashMap<String, File>();
-        File configDir = profilesDir.getParentFile();
-        addModrinthDatabaseCandidate(candidates, configDir == null ? null : new File(configDir, "app.db"));
-        addModrinthDatabaseCandidate(candidates, databaseInDirectory(System.getenv("THESEUS_CONFIG_DIR")));
-        for (String root : new String[] { System.getenv("APPDATA"), System.getenv("LOCALAPPDATA") }) {
-            addModrinthDatabaseCandidate(candidates, databaseInDirectory(root, "com.modrinth.theseus"));
-            addModrinthDatabaseCandidate(candidates, databaseInDirectory(root, "ModrinthApp"));
-        }
-        return new ArrayList<File>(candidates.values());
-    }
-
-    private static File databaseInDirectory(String parent, String child) {
-        return parent == null || parent.trim().isEmpty() ? null : new File(new File(parent), child + File.separator + "app.db");
-    }
-
-    private static File databaseInDirectory(String directory) {
-        return directory == null || directory.trim().isEmpty() ? null : new File(directory, "app.db");
-    }
-
-    private static void addModrinthDatabaseCandidate(Map<String, File> candidates, File dbFile) {
-        if (dbFile == null || !dbFile.isFile()) return;
-        File canonical = canonicalize(dbFile);
-        candidates.put(canonical.getAbsolutePath().toLowerCase(), canonical);
-    }
-
-    private static boolean modrinthDatabaseContainsProfile(File dbFile, String profilePath) throws java.sql.SQLException {
-        try (java.sql.Connection conn = openModrinthDb(dbFile, false)) {
-            if (modrinthUsesCurrentSchema(conn)) {
-                try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                        "SELECT 1 FROM instances WHERE path = ?")) {
-                    ps.setString(1, profilePath);
-                    try (java.sql.ResultSet rs = ps.executeQuery()) {
-                        return rs.next();
-                    }
-                }
-            }
-            try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                    "SELECT 1 FROM profiles WHERE path = ?")) {
-                ps.setString(1, profilePath);
-                try (java.sql.ResultSet rs = ps.executeQuery()) {
-                    return rs.next();
-                }
-            }
-        }
-    }
-
-    private static String describeThrowable(Throwable t) {
-        String message = t.getMessage();
-        return message == null || message.trim().isEmpty() ? t.getClass().getName() : t.getClass().getSimpleName() + ": " + message;
-    }
-
-    private static File canonicalize(File f) {
+    static File canonicalize(File f) {
         try { return f.getCanonicalFile(); }
         catch (Exception e) { return f.getAbsoluteFile(); }
     }
@@ -527,11 +430,6 @@ public class Main {
             || (parent != null && parent.getName().equals("profiles"));
     }
 
-    private static boolean hasSupportedConfig(File dir) {
-        File instanceJson = new File(dir, "instance.json");
-        return new File(dir, "instance.cfg").isFile() || (instanceJson.isFile() && !InstanceJson.isGdLauncher(instanceJson));
-    }
-
     /**
      * The instance that a folder belongs to. A folder named minecraft or .minecraft is the game folder inside
      * the instance, unless it is an instance with that name itself.
@@ -540,168 +438,6 @@ public class Main {
         File parent = dir.getParentFile();
         if (parent == null || !isMinecraftDir(dir)) return dir;
         return !isInstanceDir(parent) && isInstanceDir(dir) ? dir : parent;
-    }
-
-    // Where the app expands variables, $INST_JAVA is the Java this instance launches with, so the hook keeps
-    // working when the installer's own Java is updated, removed or 32-bit. Other app versions get the
-    // installer's javaw.exe, which avoids a console window.
-    static String modrinthWrapperCommand(File stableJar, String jarRelativePath, boolean expandsHookVariables) {
-        String java = expandsHookVariables ? "$INST_JAVA" : getJavawExePath();
-        // Modrinth's app directory can be moved, so avoid an absolute path where the app allows it.
-        String jar = expandsHookVariables ? "$INST_DIR/" + jarRelativePath : stableJar.getAbsolutePath();
-        return "\"" + java + "\" -jar \"" + jar + "\" " + PRELAUNCH_ARG;
-    }
-
-    private static InstallResult installForModrinthProfile(File stableJar, String jarRelativePath, ModrinthInstance modrinth) {
-        return withModrinthDb(modrinth, conn -> {
-            ModrinthHook hook = readModrinthHook(conn, modrinth.profilePath);
-            if (hook == null) return profileNotFound(modrinth.profilePath);
-            return writeModrinthHook(conn, modrinth.profilePath, hook,
-                modrinthWrapperCommand(stableJar, jarRelativePath, modrinthExpandsHookVariables(conn)));
-        });
-    }
-
-    // Modrinth App 0.17.4 and later expand variables such as $INST_DIR in hooks. The database does not record
-    // the app version, and 0.17.3 has the same migrations as 0.17.4, so look for a later migration.
-    static boolean modrinthExpandsHookVariables(java.sql.Connection conn) {
-        try (java.sql.Statement st = conn.createStatement();
-             java.sql.ResultSet rs = st.executeQuery("SELECT 1 FROM _sqlx_migrations WHERE version >= 20260805120000")) {
-            return rs.next();
-        } catch (java.sql.SQLException e) {
-            return false;
-        }
-    }
-
-    private static InstallResult clearModrinthPreLaunchHook(ModrinthInstance modrinth) {
-        return withModrinthDb(modrinth, conn -> {
-            ModrinthHook hook = readModrinthHook(conn, modrinth.profilePath);
-            return hook == null ? profileNotFound(modrinth.profilePath)
-                : writeModrinthHook(conn, modrinth.profilePath, hook, null);
-        });
-    }
-
-    private static InstallResult withModrinthDb(ModrinthInstance modrinth, ModrinthSqlOp op) {
-        if (!modrinth.dbFile.exists()) {
-            return InstallResult.failed(Failure.modrinth("Modrinth App database not found at: " + modrinth.dbFile.getAbsolutePath()));
-        }
-        try (java.sql.Connection conn = openModrinthDb(modrinth.dbFile, true)) {
-            return op.run(conn);
-        } catch (Throwable e) {
-            return InstallResult.failed(Failure.modrinth("Modrinth database error: " + describeThrowable(e)));
-        }
-    }
-
-    // Never create a database: a missing file means a wrong guess, not an empty Modrinth install.
-    private static java.sql.Connection openModrinthDb(File dbFile, boolean writable) throws java.sql.SQLException {
-        useSqliteTempDir();
-        org.sqlite.SQLiteConfig config = new org.sqlite.SQLiteConfig();
-        if (writable) {
-            config.resetOpenMode(org.sqlite.SQLiteOpenMode.CREATE);
-        } else {
-            config.setReadOnly(true);
-        }
-        config.setBusyTimeout(30000);
-        return config.createConnection("jdbc:sqlite:" + dbFile.getAbsolutePath());
-    }
-
-    // sqlite-jdbc extracts its native library into org.sqlite.tmpdir (java.io.tmpdir by default). Temp
-    // cleaners and antivirus quarantine break that copy, so keep it in Toolscreen's own folder.
-    private static void useSqliteTempDir() {
-        if (System.getProperty("org.sqlite.tmpdir") != null) return;
-        File dllDir = getPreferredPersistentDllDir();
-        File base = dllDir.getParentFile() != null ? dllDir.getParentFile() : dllDir;
-        File sqliteDir = new File(base, "sqlite");
-        if (sqliteDir.isDirectory() || sqliteDir.mkdirs()) {
-            System.setProperty("org.sqlite.tmpdir", sqliteDir.getAbsolutePath());
-        }
-    }
-
-    private static boolean modrinthUsesCurrentSchema(java.sql.Connection conn) throws java.sql.SQLException {
-        try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'instances'")) {
-            try (java.sql.ResultSet rs = ps.executeQuery()) {
-                return rs.next();
-            }
-        }
-    }
-
-    /** Returns the hook record, or null when the profile/instance is absent. */
-    private static ModrinthHook readModrinthHook(java.sql.Connection conn, String profilePath) throws java.sql.SQLException {
-        if (modrinthUsesCurrentSchema(conn)) {
-            try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                    // Modrinth stores this column as SQLite JSONB. json(...) converts
-                    // the binary representation back to text before Gson parses it.
-                    "SELECT instances.id, json(instance_launch_overrides.overrides) " +
-                    "FROM instances LEFT JOIN instance_launch_overrides " +
-                    "ON instance_launch_overrides.instance_id = instances.id WHERE instances.path = ?")) {
-                ps.setString(1, profilePath);
-                try (java.sql.ResultSet rs = ps.executeQuery()) {
-                    if (!rs.next()) return null;
-                    JsonObject overrides = parseModrinthOverrides(rs.getString(2));
-                    return new ModrinthHook(true, rs.getString(1), overrides);
-                }
-            }
-        }
-        try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                "SELECT path FROM profiles WHERE path = ?")) {
-            ps.setString(1, profilePath);
-            try (java.sql.ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? new ModrinthHook(false, null, null) : null;
-            }
-        }
-    }
-
-    private static InstallResult writeModrinthHook(java.sql.Connection conn, String profilePath, ModrinthHook hook, String value) throws java.sql.SQLException {
-        if (hook.currentSchema) {
-            JsonObject hooks = getModrinthHooks(hook.overrides, value != null);
-            if (value == null) {
-                if (hooks != null) {
-                    hooks.remove("pre_launch");
-                    if (hooks.entrySet().isEmpty()) hook.overrides.remove("hooks");
-                }
-            } else {
-                hooks.addProperty("pre_launch", value);
-            }
-            try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO instance_launch_overrides (instance_id, overrides) VALUES (?, jsonb(?)) " +
-                    "ON CONFLICT(instance_id) DO UPDATE SET overrides = excluded.overrides")) {
-                ps.setString(1, hook.instanceId);
-                ps.setString(2, hook.overrides.toString());
-                ps.executeUpdate();
-            }
-            return InstallResult.SUCCESS;
-        }
-        try (java.sql.PreparedStatement ps = conn.prepareStatement(
-                "UPDATE profiles SET override_hook_pre_launch = ? WHERE path = ?")) {
-            ps.setString(1, value);
-            ps.setString(2, profilePath);
-            if (ps.executeUpdate() == 0) return profileNotFound(profilePath);
-        }
-        return InstallResult.SUCCESS;
-    }
-
-    private static JsonObject parseModrinthOverrides(String value) throws java.sql.SQLException {
-        if (value == null || value.trim().isEmpty() || value.trim().equals("null")) return new JsonObject();
-        try {
-            JsonElement parsed = JsonParser.parseString(value);
-            if (!parsed.isJsonObject()) throw new IllegalArgumentException("launch overrides are not a JSON object");
-            return parsed.getAsJsonObject();
-        } catch (Exception e) {
-            throw new java.sql.SQLException("Invalid Modrinth launch overrides JSON", e);
-        }
-    }
-
-    private static JsonObject getModrinthHooks(JsonObject overrides, boolean create) {
-        JsonElement hooksElement = overrides.get("hooks");
-        if (hooksElement != null && hooksElement.isJsonObject()) return hooksElement.getAsJsonObject();
-        if (!create) return null;
-        JsonObject hooks = new JsonObject();
-        overrides.add("hooks", hooks);
-        return hooks;
-    }
-
-    private static InstallResult profileNotFound(String profilePath) {
-        return InstallResult.failed(Failure.modrinth("Modrinth instance '" + profilePath + "' not found in database."));
     }
 
     /**
@@ -758,7 +494,7 @@ public class Main {
      * On double-click install: ensure the persistent DLL folder exists, and ask to exclude it from Windows Defender.
      * The launcher integration can still be installed without the exclusion.
      */
-    private static void prepareDllFolderAndDefenderExclusionForInstall(File installedJar) {
+    private static void prepareDllFolderAndDefenderExclusionForInstall() {
         File dllDir = getPreferredPersistentDllDir();
         if (!dllDir.isDirectory() && !dllDir.mkdirs()) {
             showFailedWindow(Failure.other("The folder " + dllDir.getAbsolutePath() + " could not be created."));
@@ -766,15 +502,13 @@ public class Main {
             return;
         }
 
-        String[] exclusions = defenderExclusions(dllDir, installedJar);
-        if (areDefenderExclusionsPresent(exclusions)) {
+        String folder = normalizeDefenderPath(dllDir.getAbsolutePath());
+        if (isDefenderExclusionPresent(folder)) {
             return;
         }
 
         InstallerWindows windows = windows();
-        String folder = exclusions[0];
-        String file = exclusions.length > 1 ? exclusions[1] : null;
-        Answer answer = showDefenderWindow(windows.defender(folder, file));
+        Answer answer = showDefenderWindow(windows.defender(folder));
         while (answer != Answer.SKIP) {
             if (answer == Answer.CANCEL) {
                 System.exit(1);
@@ -782,16 +516,16 @@ public class Main {
             }
 
             // This shows one administrator prompt.
-            String error = addDefenderExclusions(dllDir, installedJar);
-            if (error == null || areDefenderExclusionsPresent(exclusions)) {
+            String error = addDefenderExclusion(dllDir);
+            if (error == null || isDefenderExclusionPresent(folder)) {
                 return;
             }
-            log("[" + PROJECT_NAME + "] The Windows Defender exclusions could not be added: " + error);
+            log("[" + PROJECT_NAME + "] The Windows Defender exclusion could not be added: " + error);
 
-            answer = showDefenderWindow(windows.defenderManual(folder, file, Main::openWindowsSecurityExclusionsUi));
+            answer = showDefenderWindow(windows.defenderManual(folder, Main::openWindowsSecurityExclusionsUi));
             if (answer == Answer.OK || answer == Answer.NO_WINDOW) {
                 // Windows does not let every user read the exclusions.
-                if (!areDefenderExclusionsPresent(exclusions)) {
+                if (!isDefenderExclusionPresent(folder)) {
                     windows.defenderUnknown().show();
                 }
                 return;
@@ -825,29 +559,12 @@ public class Main {
     }
 
     // <compatibility-policy>
-    /** The folder, then the JAR. */
-    private static String[] defenderExclusions(File dllDir, File installedJar) {
-        return new String[] {
-            normalizePathForDefenderExclusionCheck(dllDir.getAbsolutePath()),
-            normalizePathForDefenderExclusionCheck(installedJar.getAbsolutePath())
-        };
-    }
-
-    private static boolean areDefenderExclusionsPresent(String[] exclusions) {
-        for (String path : exclusions) {
-            if (!isDefenderExclusionPresent("HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths", path)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
-     * Ensure the Defender exclusions using exactly one UAC prompt by spawning an elevated helper
+     * Ensure the Defender exclusion using exactly one UAC prompt by spawning an elevated helper
      * instance of this JAR. The helper runs Get-MpPreference (admin) and adds what is missing.
      * Returns null, or why it did not work.
      */
-    private static String addDefenderExclusions(File dllDir, File installedJar) {
+    private static String addDefenderExclusion(File dllDir) {
         try {
             File outFile = File.createTempFile("easyinject-defender-ensure-", ".txt");
             outFile.deleteOnExit();
@@ -855,7 +572,6 @@ public class Main {
             String params =
                 "-jar \"" + getJarPath() + "\" " +
                 DEFENDER_ELEVATED_ENSURE_ARG + " \"" + dllDir.getAbsolutePath() + "\" " +
-                DEFENDER_ELEVATED_SELFJAR_ARG + " \"" + installedJar.getAbsolutePath() + "\" " +
                 DEFENDER_ELEVATED_OUT_ARG + " \"" + outFile.getAbsolutePath() + "\"";
 
             ExecResult elevated = execElevatedAndWait(getJavawExePath(), params, 120_000);
@@ -880,17 +596,8 @@ public class Main {
 
     // </compatibility-policy>
     // <reduced-policy>
-//|    /** Reduced policy: exclude only the exact persistent DLL directory. */
-//|    private static String[] defenderExclusions(File dllDir, File ignoredInstaller) {
-//|        return new String[] { normalizeReducedDefenderPath(dllDir.getAbsolutePath()) };
-//|    }
-//|
-//|    private static boolean areDefenderExclusionsPresent(String[] exclusions) {
-//|        return isReducedDefenderExclusionPresent(exclusions[0]);
-//|    }
-//|
 //|    /** Returns null, or why it did not work. */
-//|    private static String addDefenderExclusions(File dllDir, File ignoredInstaller) {
+//|    private static String addDefenderExclusion(File dllDir) {
 //|        ReducedExecResult result = ensureReducedDefenderExclusionWithSingleUac(dllDir);
 //|        return result.success ? null : result.output;
 //|    }
@@ -1038,7 +745,6 @@ public class Main {
     // <compatibility-policy>
     private static int runDefenderElevatedEnsureMode(String[] args) {
         String target = getArgumentValue(args, DEFENDER_ELEVATED_ENSURE_ARG);
-        String selfJarOverride = getArgumentValue(args, DEFENDER_ELEVATED_SELFJAR_ARG);
         String outPath = getArgumentValue(args, DEFENDER_ELEVATED_OUT_ARG);
         if (target == null || target.trim().isEmpty() || outPath == null || outPath.trim().isEmpty()) {
             return 2;
@@ -1056,18 +762,8 @@ public class Main {
             script = File.createTempFile("easyinject-defender-ensure-", ".ps1");
             script.deleteOnExit();
 
-            String selfJarPath = null;
-            if (selfJarOverride != null && !selfJarOverride.trim().isEmpty()) {
-                selfJarPath = selfJarOverride.trim();
-            } else {
-                selfJarPath = safeGetJarPathOrNull();
-            }
-            if (selfJarPath == null) {
-                selfJarPath = "";
-            }
-
             String scriptText =
-                "param([string]$TargetPath, [string]$SelfJarPath, [string]$OutFile)\n" +
+                "param([string]$TargetPath, [string]$OutFile)\n" +
                 "$ErrorActionPreference='Stop'\n" +
                 DEFENDER_PATH_FUNCTIONS +
                 "function IsCoveredByPref([string]$want) {\n" +
@@ -1092,40 +788,19 @@ public class Main {
                 "}\n" +
                 "try {\n" +
                 "  if (-not (Test-Path -LiteralPath $TargetPath)) { New-Item -ItemType Directory -Force -Path $TargetPath | Out-Null }\n" +
-                "  $targets = @()\n" +
-                "  $targets += $TargetPath\n" +
-                "  if (-not [string]::IsNullOrWhiteSpace($SelfJarPath)) {\n" +
-                "    try { if (Test-Path -LiteralPath $SelfJarPath) { $targets += $SelfJarPath } } catch { }\n" +
-                "  }\n" +
-                "  $wants = @()\n" +
-                "  foreach ($t in $targets) {\n" +
-                "    $n = Normalize $t\n" +
-                "    if (-not [string]::IsNullOrWhiteSpace($n)) { $wants += $n }\n" +
-                "  }\n" +
-                "  foreach ($t in $targets) {\n" +
-                "    $want = Normalize $t\n" +
-                "    if ([string]::IsNullOrWhiteSpace($want)) { continue }\n" +
-                "    $covered = IsCoveredByPref $want\n" +
-                "    if (-not $covered) {\n" +
-                "      try { Add-MpPreference -ExclusionPath $t | Out-Null } catch { }\n" +
-                "      try {\n" +
-                "        $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
-                "        if (-not (Test-Path -LiteralPath $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n" +
-                "        New-ItemProperty -Path $regPath -Name $want -PropertyType DWord -Value 0 -Force | Out-Null\n" +
-                "      } catch { }\n" +
-                "    }\n" +
+                "  $want = Normalize $TargetPath\n" +
+                "  if (-not (IsCoveredByPref $want)) {\n" +
+                "    try { Add-MpPreference -ExclusionPath $TargetPath | Out-Null } catch { }\n" +
+                "    try {\n" +
+                "      $regPath = 'HKLM:\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths'\n" +
+                "      if (-not (Test-Path -LiteralPath $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n" +
+                "      New-ItemProperty -Path $regPath -Name $want -PropertyType DWord -Value 0 -Force | Out-Null\n" +
+                "    } catch { }\n" +
                 "  }\n" +
                 "  # Verify with retries (Defender can update asynchronously).\n" +
                 "  $ok = $false\n" +
                 "  for ($i = 0; $i -lt 20 -and -not $ok; $i++) {\n" +
-                "    $all = $true\n" +
-                "    foreach ($w in $wants) {\n" +
-                "      if ([string]::IsNullOrWhiteSpace($w)) { continue }\n" +
-                "      $oneOk = (IsCoveredByPref $w)\n" +
-                "      if (-not $oneOk) { $oneOk = (IsCoveredByReg $w) }\n" +
-                "      if (-not $oneOk) { $all = $false; break }\n" +
-                "    }\n" +
-                "    if ($all) { $ok = $true; break }\n" +
+                "    if ((IsCoveredByPref $want) -or (IsCoveredByReg $want)) { $ok = $true; break }\n" +
                 "    Start-Sleep -Milliseconds 250\n" +
                 "  }\n" +
                 "  if ($ok) { 'OK' | Out-File -FilePath $OutFile -Encoding UTF8 -Force; exit 0 }\n" +
@@ -1149,7 +824,6 @@ public class Main {
                 "-ExecutionPolicy", "Bypass",
                 "-File", script.getAbsolutePath(),
                 "-TargetPath", target,
-                "-SelfJarPath", selfJarPath,
                 "-OutFile", outFile.getAbsolutePath()
             });
 
@@ -1236,7 +910,7 @@ public class Main {
             return new AdminMpPreferenceCheckResult(false, false, "Not Windows");
         }
 
-        String wanted = normalizePathForDefenderExclusionCheck(path);
+        String wanted = normalizeDefenderPath(path);
         if (wanted.isEmpty()) {
             return new AdminMpPreferenceCheckResult(false, false, "Empty path");
         }
@@ -1296,7 +970,7 @@ public class Main {
                 if (line == null) {
                     continue;
                 }
-                String exclusion = normalizePathForDefenderExclusionCheck(line);
+                String exclusion = normalizeDefenderPath(line);
                 if (exclusion.isEmpty()) {
                     continue;
                 }
@@ -1371,7 +1045,7 @@ public class Main {
 //|                writeReducedResult(outFile, "FAIL: requested path is not the configured persistent DLL directory");
 //|                return 2;
 //|            }
-//|            if (isReducedDefenderExclusionPresent(actual)) {
+//|            if (isDefenderExclusionPresent(actual)) {
 //|                writeReducedResult(outFile, "OK: exclusion already present");
 //|                return 0;
 //|            }
@@ -1390,7 +1064,7 @@ public class Main {
 //|                writeReducedResult(outFile, "FAIL: " + result.output);
 //|                return 1;
 //|            }
-//|            if (!isReducedDefenderExclusionPresent(actual)) {
+//|            if (!isDefenderExclusionPresent(actual)) {
 //|                writeReducedResult(outFile, "FAIL: exclusion verification failed");
 //|                return 1;
 //|            }
@@ -1476,15 +1150,10 @@ public class Main {
     }
 
     static File getPreferredPersistentDllDir() {
-        String userHome = null;
-        try {
-            userHome = System.getProperty("user.home");
-        } catch (Throwable ignored) {
-            userHome = null;
-        }
-
-        if (userHome == null) {
-            userHome = "";
+        // The EXE uses the same folder. Java can have another idea of the home folder.
+        String userHome = System.getenv("USERPROFILE");
+        if (userHome == null || !new File(userHome.trim()).isDirectory()) {
+            userHome = System.getProperty("user.home", "");
         }
         userHome = userHome.trim();
 
@@ -1541,7 +1210,7 @@ public class Main {
     }
 
     private static boolean isDefenderExclusionPresentViaRegistry(String key, String path) {
-        String wanted = normalizePathForDefenderExclusionCheck(path);
+        String wanted = normalizeDefenderPath(path);
         if (wanted.isEmpty()) {
             return false;
         }
@@ -1560,7 +1229,7 @@ public class Main {
                 continue;
             }
 
-            String candidate = normalizePathForDefenderExclusionCheck(ex);
+            String candidate = normalizeDefenderPath(ex);
             if (candidate.isEmpty()) {
                 continue;
             }
@@ -1572,12 +1241,12 @@ public class Main {
         return false;
     }
 
-    private static boolean isDefenderExclusionPresent(String exclusionsKey, String path) {
+    private static boolean isDefenderExclusionPresent(String path) {
         // Check both:
         // 1) Registry (fast, no dependencies)
         // 2) Defender API (Get-MpPreference) because Windows Security can show exclusions that are not
         //    readable via our registry query approach (Tamper Protection / implementation differences).
-        if (isDefenderExclusionPresentViaRegistry(exclusionsKey, path)) {
+        if (isDefenderExclusionPresentViaRegistry("HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths", path)) {
             return true;
         }
 
@@ -1589,7 +1258,7 @@ public class Main {
             return false;
         }
 
-        String wanted = normalizePathForDefenderExclusionCheck(path);
+        String wanted = normalizeDefenderPath(path);
         if (wanted.isEmpty()) {
             return false;
         }
@@ -1620,7 +1289,7 @@ public class Main {
             if (line == null) {
                 continue;
             }
-            String exclusion = normalizePathForDefenderExclusionCheck(line);
+            String exclusion = normalizeDefenderPath(line);
             if (exclusion.isEmpty()) {
                 continue;
             }
@@ -1649,7 +1318,7 @@ public class Main {
         return q32.exitCode == 0;
     }
 
-    private static String normalizePathForDefenderExclusionCheck(String path) {
+    private static String normalizeDefenderPath(String path) {
         if (path == null) {
             return "";
         }
@@ -1780,8 +1449,8 @@ public class Main {
         if (exclusionPath == null || wantedPath == null) {
             return false;
         }
-        String exclusion = normalizePathForDefenderExclusionCheck(exclusionPath);
-        String wanted = normalizePathForDefenderExclusionCheck(wantedPath);
+        String exclusion = normalizeDefenderPath(exclusionPath);
+        String wanted = normalizeDefenderPath(wantedPath);
         if (exclusion.isEmpty() || wanted.isEmpty()) {
             return false;
         }
@@ -1811,7 +1480,7 @@ public class Main {
         if (p == null) {
             return null;
         }
-        String s = normalizePathForDefenderExclusionCheck(p);
+        String s = normalizeDefenderPath(p);
         if (s.isEmpty()) {
             return null;
         }
@@ -1919,7 +1588,7 @@ public class Main {
 
     // </compatibility-policy>
     // <reduced-policy>
-//|    private static String normalizeReducedDefenderPath(String path) {
+//|    private static String normalizeDefenderPath(String path) {
 //|        if (path == null) return "";
 //|        try {
 //|            path = new File(path).getCanonicalPath();
@@ -1932,8 +1601,8 @@ public class Main {
 //|        return path;
 //|    }
 //|
-//|    private static boolean isReducedDefenderExclusionPresent(String path) {
-//|        String wanted = normalizeReducedDefenderPath(path);
+//|    private static boolean isDefenderExclusionPresent(String path) {
+//|        String wanted = normalizeDefenderPath(path);
 //|        if (wanted.isEmpty()) return false;
 //|        String command = printPathsCommand("(Get-MpPreference).ExclusionPath");
 //|        ReducedExecResult result = execReducedCommand(new String[] {
@@ -1942,7 +1611,7 @@ public class Main {
 //|        if (!result.success) return false;
 //|        String[] lines = result.output.split("\\r?\\n");
 //|        for (String line : lines) {
-//|            String exclusion = normalizeReducedDefenderPath(line.trim());
+//|            String exclusion = normalizeDefenderPath(line.trim());
 //|            if (wanted.equalsIgnoreCase(exclusion)
 //|                    || (!exclusion.isEmpty() && wanted.toLowerCase(java.util.Locale.ROOT)
 //|                        .startsWith((exclusion + "\\").toLowerCase(java.util.Locale.ROOT)))) return true;
@@ -2014,70 +1683,9 @@ public class Main {
 //|    // </reduced-policy>
 
     /**
-     * Result of attempting to install the PreLaunchCommand.
+     * Ensure launcher processes are fully closed before changing the settings of an instance.
      */
-    private static class InstallResult {
-        static final InstallResult SUCCESS = new InstallResult(true, null);
-        static final InstallResult CANCELLED = new InstallResult(false, null);
-
-        final boolean success;
-        /** Null if the user cancelled. */
-        final Failure failure;
-
-        private InstallResult(boolean success, Failure failure) {
-            this.success = success;
-            this.failure = failure;
-        }
-
-        static InstallResult failed(Failure failure) {
-            return new InstallResult(false, failure);
-        }
-    }
-
-    /**
-     * Install the PreLaunchCommand into instance.cfg (MultiMC/Prism), overwriting any existing command.
-     */
-    private static InstallResult installPreLaunchCommand(File instanceCfg, String command) {
-        try {
-            InstallResult closeResult = closeLaunchersBeforePreLaunchUpdate();
-            if (!closeResult.success) {
-                return closeResult;
-            }
-
-            // Read after closing: the launcher may flush settings on exit.
-            List<String> lines = Files.readAllLines(instanceCfg.toPath(), StandardCharsets.UTF_8);
-            List<String> updated = InstanceCfg.update(lines, command);
-            ConfigFile.writeLines(instanceCfg.toPath(), updated);
-
-            return InstallResult.SUCCESS;
-            
-        } catch (Exception e) {
-            return InstallResult.failed(Failure.of(e, instanceCfg));
-        }
-    }
-
-    /**
-     * Install the PreLaunchCommand into instance.json (ATLauncher), overwriting any existing command.
-     * Sets "enableCommands": true and "preLaunchCommand": "<command>" inside the "launcher" object.
-     */
-    private static InstallResult installPreLaunchCommandJson(File instanceJson, String command) {
-        try {
-            InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            if (!AtLauncherSupport.ensureClosedInteractive(windows(), !command.isEmpty()))
-                return InstallResult.CANCELLED;
-            // Closing a launcher may flush its settings. Preserve those final changes.
-            JsonObject root = InstanceJson.parse(new String(Files.readAllBytes(instanceJson.toPath()), StandardCharsets.UTF_8));
-            ConfigFile.write(instanceJson.toPath(), InstanceJson.update(root, command));
-            return InstallResult.SUCCESS;
-        } catch (Exception e) {
-            return InstallResult.failed(Failure.of(e, instanceJson));
-        }
-    }
-
-    /**
-     * Ensure launcher processes are fully closed before updating pre-launch command config.
-     */
-    private static InstallResult closeLaunchersBeforePreLaunchUpdate() {
+    private static WrapperSetup.Result closeLaunchersBeforeChange() {
         String[] imageNames = new String[] {"prismlauncher.exe", "multimc.exe"};
         final long timeoutMs = 10000L;
 
@@ -2098,7 +1706,7 @@ public class Main {
                 }
 
                 if (stillRunning.isEmpty()) {
-                    return InstallResult.SUCCESS;
+                    return WrapperSetup.Result.SUCCESS;
                 }
 
                 Thread.sleep(200);
@@ -2115,15 +1723,15 @@ public class Main {
             }
 
             if (!stillRunning.isEmpty()) {
-                return InstallResult.failed(Failure.launcherStillOpen(launcherNames(stillRunning)));
+                return WrapperSetup.Result.failed(Failure.launcherStillOpen(launcherNames(stillRunning)));
             }
 
-            return InstallResult.SUCCESS;
+            return WrapperSetup.Result.SUCCESS;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return InstallResult.failed(Failure.other("Interrupted while closing launcher processes."));
+            return WrapperSetup.Result.failed(Failure.other("Interrupted while closing launcher processes."));
         } catch (Exception e) {
-            return InstallResult.failed(Failure.other("Failed to close launcher processes: " + e.getMessage()));
+            return WrapperSetup.Result.failed(Failure.other("Failed to close launcher processes: " + e.getMessage()));
         }
     }
 
@@ -2452,15 +2060,21 @@ public class Main {
      * Launcher Mode: Spawn a hidden watcher process and exit immediately.
      */
     private static int runLauncherMode() {
+        File instanceRoot = resolveInstanceRootDir();
+        if (instanceRoot != null && WrapperSetup.isActive(instanceRoot)) {
+            System.out.println("[" + PROJECT_NAME + "] " + WrapperCommand.FILE_NAME + " does the work of this pre-launch command");
+            return 0;
+        }
+
         // Start each run with a clean log file (watcher will append within this run).
         resetLogFilesForStartup();
 
         System.out.println("[" + PROJECT_NAME + "] Starting launcher mode");
 
         // Do this before the update check: a leftover watcher keeps the JAR open.
-        takeWatcherTurn();
+        takeWatcherTurn(instanceRoot);
 
-        if (!runInstancePrelaunchTxtChain()) {
+        if (!runInstancePrelaunchTxtChain(instanceRoot)) {
             return 1;
         }
 
@@ -2547,18 +2161,20 @@ public class Main {
         }
     }
 
-    /**
-     * Execute each non-empty line in prelaunch.txt in the instance root folder.
-     * Lines starting with '#', ';', or '//' are treated as comments.
-     */
-    private static boolean runInstancePrelaunchTxtChain() {
-        File instanceRoot = resolveInstanceRootDir();
+    private static boolean runInstancePrelaunchTxtChain(File instanceRoot) {
         if (instanceRoot == null) {
             return true;
         }
 
         String jarPath = safeGetJarPathOrNull();
-        File prelaunchTxt = findPrelaunchTxt(instanceRoot, jarPath != null ? new File(jarPath).getParentFile() : null);
+        return runPrelaunchTxt(findPrelaunchTxt(instanceRoot, jarPath != null ? new File(jarPath).getParentFile() : null));
+    }
+
+    /**
+     * Execute each non-empty line in prelaunch.txt in the instance root folder.
+     * Lines starting with '#', ';', or '//' are treated as comments.
+     */
+    static boolean runPrelaunchTxt(File prelaunchTxt) {
         if (!prelaunchTxt.isFile()) {
             return true;
         }
@@ -2712,8 +2328,7 @@ public class Main {
         return thread;
     }
 
-    private static WatcherTurn takeWatcherTurn() {
-        File instanceRoot = resolveInstanceRootDir();
+    private static WatcherTurn takeWatcherTurn(File instanceRoot) {
         return WatcherTurn.take(PROJECT_NAME + "|"
             + normalizePathForCompare(String.valueOf(instanceRoot)).toLowerCase(java.util.Locale.ROOT), instanceRoot);
     }
@@ -2845,7 +2460,7 @@ public class Main {
             // which is too late for an injected implicit layer to participate
             // in the application's device dispatch chain.
             long startTime = System.currentTimeMillis();
-            WatcherTurn turn = takeWatcherTurn();
+            WatcherTurn turn = takeWatcherTurn(resolveInstanceRootDir());
             int javaProcessId;
             GameFinder finder = new GameFinder(targetDirs, thisInstId, launchTime,
                 message -> log("[" + PROJECT_NAME + "] " + message));
@@ -3124,16 +2739,9 @@ public class Main {
      */
     private static File getEmbeddedDllExtractDir() {
         try {
-            String userHome = System.getProperty("user.home");
-            if (userHome != null) {
-                userHome = userHome.trim();
-            }
-
-            if (userHome != null && !userHome.isEmpty()) {
-                File dir = new File(new File(new File(userHome, ".config"), getBrandedConfigFolderName()), "dlls");
-                if ((dir.exists() && dir.isDirectory()) || dir.mkdirs()) {
-                    return dir;
-                }
+            File dir = getPreferredPersistentDllDir();
+            if ((dir.exists() && dir.isDirectory()) || dir.mkdirs()) {
+                return dir;
             }
         } catch (Throwable ignored) {
             // Fall through to temp fallback.
@@ -3405,6 +3013,10 @@ public class Main {
      * This runs before watcher starts, so we do not reuse watcher-mode PrintWriter.
      */
     private static void launcherLog(String message) {
+        launcherLog(injectorLogFile(System.getProperty("user.dir")), message);
+    }
+
+    private static void launcherLog(File log, String message) {
         String msg = message != null ? message : "";
         String timestamp;
         try {
@@ -3423,7 +3035,7 @@ public class Main {
 
         // Append to injector.log (best-effort).
         try {
-            FileWriter fw = new FileWriter(injectorLogFile(System.getProperty("user.dir")), true);
+            FileWriter fw = new FileWriter(log, true);
             try {
                 fw.write(line + System.lineSeparator());
             } finally {
@@ -3447,7 +3059,7 @@ public class Main {
     /**
      * Log a message to both console and file.
      */
-    private static void log(String message) {
+    static void log(String message) {
         String timestamp = dateFormat.format(new Date());
         String line = "[" + timestamp + "] " + message;
         System.out.println(line);

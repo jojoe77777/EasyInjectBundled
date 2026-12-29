@@ -399,12 +399,6 @@ class MainTest {
         for (String text : new String[] {null, "", "x", "-5", "99999999999999999999"}) assertEquals(0, Main.parseLaunchTime(text));
     }
 
-    @Test
-    void newCommandsWorkFromTheGameFolder() {
-        assertEquals("\\\"$INST_JAVA\\\" -jar \\\"../Toolscreen.jar\\\"", Main.preLaunchCommandCfg("Toolscreen.jar"));
-        assertEquals("\\\"$INST_JAVA\\\" -jar \\\"../.minecraft/Toolscreen.jar\\\"", Main.preLaunchCommandCfg(".minecraft/Toolscreen.jar"));
-    }
-
     @Test @EnabledOnOs(OS.WINDOWS)
     void aJarInAFolderOutsideTheCodePageIsGivenAsARelativePath() {
         String star = "C:\\a\\1.16.1 \u2605";
@@ -432,13 +426,14 @@ class MainTest {
             String tmp = folder(name).getPath();
             File out = temp.resolve("jna.txt").toFile();
             ProcessBuilder pb = new ProcessBuilder(Paths.get(System.getProperty("java.home"), "bin", "java.exe").toString(),
-                "-Duser.home=" + home, "-cp", System.getProperty("java.class.path"), JnaRunner.class.getName());
+                "-cp", System.getProperty("java.class.path"), JnaRunner.class.getName());
+            pb.environment().put("USERPROFILE", home);
             pb.environment().put("TEMP", tmp);
             pb.environment().put("TMP", tmp);
             assertEquals(0, pb.redirectError(temp.resolve("jna-err.txt").toFile()).redirectOutput(out).start().waitFor());
             String chosen = new String(Files.readAllBytes(out.toPath()), StandardCharsets.UTF_8).trim();
-            assertEquals(Main.isAnsi(tmp) ? "null" : new File(Main.getPreferredPersistentDllDir().getParentFile().getPath()
-                .replace(System.getProperty("user.home"), home), "jna").getPath(), chosen);
+            assertEquals(Main.isAnsi(tmp) ? "null" : new File(home + "/.config/"
+                + Main.getPreferredPersistentDllDir().getParentFile().getName(), "jna").getPath(), chosen);
         }
     }
 
@@ -492,4 +487,10 @@ class MainTest {
         assertEquals(expected.toString(), result.output);
     }
     // </compatibility-policy>
+
+    @Test
+    void theModsFolderIsTheWrongPlace() {
+        RuntimeException e = assertThrows(RuntimeException.class, () -> new FabricModError().onInitialize());
+        assertTrue(e.getMessage().contains(" is an installer, NOT a Minecraft mod."), e.getMessage());
+    }
 }

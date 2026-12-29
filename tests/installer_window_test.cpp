@@ -24,7 +24,7 @@ static std::string text(const Content& content) { return fs::path(plainText(cont
 
 static const Brand brand{L"Toolscreen", L"1.5.4"};
 static const fs::path instance = L"C:\\Users\\Player\\AppData\\Roaming\\PrismLauncher\\instances\\Speedrun 1.16.1";
-static const Exclusions exclusions{L"C:\\Users\\Player\\.config\\toolscreen\\dlls", instance / L"Toolscreen.exe"};
+static const fs::path dlls = L"C:\\Users\\Player\\.config\\toolscreen\\dlls";
 
 static void testLayout() {
     require(Fonts::get() != nullptr, "the fonts load");
@@ -35,8 +35,10 @@ static void testLayout() {
     const auto longName = instance.parent_path() / (std::wstring(90, L'W') + L" \u914d\u7f6e");
     const std::vector<Content> contents = {
         installed(brand, instance), installed(brand, longName), confirmUninstall(brand, longName), setup(brand),
-        defender(brand, exclusions), defender(brand, {exclusions.folder, {}}), defenderManual(brand, exclusions),
+        defender(brand, dlls), defender(brand, longName), defenderManual(brand, dlls),
         managedByMcsr(brand), installFailed(brand, cannotAccess(longName / L"instance.cfg")),
+        installFailed(brand, {Failure::Reason::Sandbox}), installFailed(brand, {Failure::Reason::WrapperScript}),
+        installFailed(brand, {Failure::Reason::SpaceInPath, longName.wstring()}), installFailed(brand, {Failure::Reason::DollarInPath, longName.wstring()}),
         installFailed(brand, other(std::string(300, 'x'))), updateAvailable(brand, L"1.6.0", L"https://example.com"),
         downloadingUpdate(brand, L"1.6.0"), downloading(brand, longName / L"Toolscreen.exe")};
     for (const auto& content : contents) {
@@ -54,7 +56,7 @@ static void testLayout() {
         }
     }
     require(lines(layout(installed(brand, instance))) == 3, "a normal window has one line for each text");
-    require(lines(layout(defender(brand, exclusions))) == 8, "the title, four lines of text, one folder and a file in two lines");
+    require(lines(layout(defender(brand, dlls))) == 6, "the title, four lines of text and one folder");
 }
 
 static void testFallbackFonts() {
@@ -97,13 +99,28 @@ static void testFailures() {
     require(text(installFailed(brand, {Failure::Reason::Modrinth, L"database is locked"})) ==
                 "Toolscreen could not be installed\nToolscreen could not read this instance from Modrinth App.\ndatabase is locked",
             "the Modrinth database");
+    using WrapperCommand::Unsupported;
+    require(failed(Unsupported(Unsupported::Problem::Sandbox)) ==
+                "Toolscreen could not be installed\nModrinth App runs this instance in a sandbox, and Toolscreen can\xE2\x80\x99t load there. "
+                "Turn off sandboxing for this instance, then try again.",
+            "a sandboxed instance");
+    require(failed(Unsupported(Unsupported::Problem::Script)) ==
+                "Toolscreen could not be installed\nThe wrapper command in ATLauncher contains %\"command\"%, and Toolscreen can\xE2\x80\x99t be "
+                "combined with it. Remove that command, then try again.",
+            "a wrapper command that is a script");
+    require(failed(Unsupported(Unsupported::Problem::Space, dlls.u8string())) ==
+                "Toolscreen could not be installed\nATLauncher can\xE2\x80\x99t use the folder of Toolscreen, because its path has a space:\n" + dlls.u8string(),
+            "a space in the path");
+    require(failed(Unsupported(Unsupported::Problem::Dollar, dlls.u8string())) ==
+                "Toolscreen could not be installed\nThe launcher can\xE2\x80\x99t use the folder of Toolscreen, because its path has a $:\n" + dlls.u8string(),
+            "a dollar sign in the path");
     require(decode("caf\xC3\xA9") == L"caf\u00e9", "UTF-8");
     if (GetACP() == 1252) require(decode("caf\xE9") == L"caf\u00e9", "the ANSI code page");
 }
 
 static void testTexts() {
-    require(text(defenderManual(brand, exclusions)).find("and add these two entries:\nFolder C:\\") != std::string::npos, "two entries");
-    require(text(defenderManual(brand, {exclusions.folder, {}})).find("and add this entry:") != std::string::npos, "one entry");
+    require(text(defenderManual(brand, dlls)).find("and add this entry:\nFolder C:\\Users") != std::string::npos, "one entry");
+    require(text(defender(brand, dlls)).find("Toolscreen loads its own DLLs into Minecraft, but") != std::string::npos, "the reason");
     require(updateAvailable(brand, L"1.6.0", L"").choices.size() == 2, "no link without an address");
     const auto progress = downloadingUpdate(brand, L"1.6.0").progressText;
     require(progress(13002342, 23488102) == L"12.4 MB of 22.4 MB" && progress(13002342, 0) == L"12.4 MB", "the downloaded part");
@@ -120,8 +137,8 @@ static void testMessageBox() {
     require(check(installed(brand, instance), MB_YESNO, Done, Uninstall, Done), "Uninstall can be reached");
     require(check(confirmUninstall(brand, instance), MB_YESNO, Uninstall, Cancel, Cancel), "a question");
     require(check(updateAvailable(brand, L"1.6.0", L"https://example.com"), MB_YESNO, Update, Cancel, Cancel), "the update");
-    require(check(defender(brand, exclusions), MB_YESNOCANCEL, AddExclusions, Skip, Exit), "three answers");
-    require(check(defenderManual(brand, exclusions), MB_YESNOCANCEL, ExclusionsAdded, TryAgain, Exit), "the most useful three answers");
+    require(check(defender(brand, dlls), MB_YESNOCANCEL, AddExclusions, Skip, Exit), "three answers");
+    require(check(defenderManual(brand, dlls), MB_YESNOCANCEL, ExclusionsAdded, TryAgain, Exit), "the most useful three answers");
 }
 
 int main() {

@@ -10,9 +10,9 @@ static void showInstallSuccessDialogWithUninstall(const fs::path &instanceCfg, c
         if (uninstall) {
             result = uninstall();
         } else if (iequals(instanceCfg.extension().string(), ".json")) {
-            result = InstanceConfig::installPreLaunchCommandJson(instanceCfg, "");
+            result = InstanceConfig::changeJson(instanceCfg, {});
         } else {
-            result = InstanceConfig::updateCfgWithLaunchersClosed(instanceCfg, "");
+            result = InstanceConfig::changeCfgWithLaunchersClosed(instanceCfg, {});
         }
 
         if (result.success) {

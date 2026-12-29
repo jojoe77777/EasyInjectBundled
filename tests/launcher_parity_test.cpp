@@ -1,7 +1,8 @@
 #include "../common/launcher_support.h"
+#include "../common/instance_cfg.h"
 #include "../common/modrinth.h"
+#include "../common/wrapper_install.h"
 #include <iostream>
-#include <windows.h>
 
 static void require(bool value, const char *message) {
     if (!value)
@@ -29,23 +30,134 @@ static std::string scalar(Modrinth::Database &db, const char *sql) {
     return s.text(0);
 }
 
+static const std::string BRAND = "Toolscreen", WRAPPER = "C:/Users/me/.config/toolscreen/dlls/wrapper/toolscreen-wrapper.exe",
+                         QUOTED = "\"" + WRAPPER + "\"", OLD = "\"$INST_DIR/Toolscreen.exe\" --prelaunch";
+
 static void testInstanceJson() {
-    const auto change = [](const char *text, const char *command) {
-        return InstanceJson::parse(InstanceJson::update(InstanceJson::parse(text), command));
+    using InstanceJson::Json;
+    const auto install = [](const std::string &text, const std::string &general = "{}") {
+        return Json::parse(InstanceJson::install(InstanceJson::parse(text), Json::parse(general), WRAPPER, BRAND));
     };
-    const auto installed = change(R"({"id":"1.16.1"})", "run");
-    require(installed["launcher"]["preLaunchCommand"] == "run" && installed["launcher"]["enableCommands"] == true,
-            "ATLauncher install");
-    const auto removed = change(installed.dump().c_str(), "");
-    require(removed["launcher"].empty() && removed["id"] == "1.16.1",
-            "ATLauncher uninstall removes the command and the override");
-    const auto kept = change(R"({"launcher":{"preLaunchCommand":"run","enableCommands":true,"wrapperCommand":"wrap",)"
-                             R"("postExitCommand":""}})", "");
-    require(!kept["launcher"].contains("preLaunchCommand") && kept["launcher"]["enableCommands"] == true &&
-                kept["launcher"]["wrapperCommand"] == "wrap",
-            "ATLauncher uninstall keeps the user's other commands");
-    require(change(R"({"launcher":{"enableCommands":true}})", "")["launcher"]["enableCommands"] == true,
+    const auto uninstall = [](const Json &root, const std::string &general = "{}", const std::string &before = "null") {
+        return Json::parse(InstanceJson::uninstall(root, Json::parse(general), BRAND, Json::parse(before)));
+    };
+    const auto usesWrapper = [](const std::string &text, const std::string &general = "{}") {
+        return InstanceJson::usesWrapper(InstanceJson::parse(text), Json::parse(general));
+    };
+    const auto wrapper = [](const Json &root) { return root["launcher"]["wrapperCommand"].get<std::string>(); };
+    for (const auto *text : {R"({"id":"1.16.1"})", R"({"id":"1.16.1","launcher":{}})",
+                             R"({"id":"1.16.1","launcher":{"wrapperCommand":null,"enableCommands":null}})"}) {
+        const auto root = install(text);
+        require(wrapper(root) == WRAPPER && root["launcher"]["enableCommands"] == true && usesWrapper(root.dump()), "ATLauncher install");
+        require(install(root.dump()) == root, "ATLauncher reinstall");
+        const auto removed = uninstall(root);
+        require(removed["launcher"].empty() && removed["id"] == "1.16.1", "ATLauncher uninstall");
+    }
+    const auto upgraded = install(R"({"launcher":{"preLaunchCommand":"\"$INST_DIR/Toolscreen.exe\" --prelaunch","enableCommands":true}})");
+    require(!upgraded["launcher"].contains("preLaunchCommand") && wrapper(upgraded) == WRAPPER, "ATLauncher upgrade");
+    require(uninstall(InstanceJson::parse(R"({"launcher":{"preLaunchCommand":"\"$INST_JAVA\" -jar \"$INST_DIR/Toolscreen.jar\"","enableCommands":true}})"))["launcher"].empty(),
+            "ATLauncher uninstall of an old setup");
+
+    const auto own = install(R"({"launcher":{"preLaunchCommand":"run","enableCommands":true,"wrapperCommand":"a %command% b","postExitCommand":"x"}})");
+    require(wrapper(own) == "a " + WRAPPER + " %command% b" && own["launcher"]["preLaunchCommand"] == "run", "ATLauncher keeps the player's commands");
+    const auto kept = uninstall(own);
+    require(wrapper(kept) == "a %command% b" && kept["launcher"]["enableCommands"] == true && kept["launcher"]["postExitCommand"] == "x",
+            "ATLauncher uninstall keeps the player's commands");
+
+    const std::string general = R"({"enableCommands":true,"wrapperCommand":"general","preLaunchCommand":"y"})";
+    const auto copied = install("{}", general);
+    require(wrapper(copied) == "general " + WRAPPER && !copied["launcher"].contains("preLaunchCommand"), "ATLauncher copies only the wrapper");
+    require(uninstall(copied, general)["launcher"].empty(), "ATLauncher uses the wrapper of its settings again");
+    require(wrapper(install("{}", R"({"enableCommands":false,"wrapperCommand":"off"})")) == WRAPPER, "a wrapper that is turned off");
+    require(wrapper(install(R"({"launcher":{"enableCommands":false,"wrapperCommand":"off"}})", general)) == WRAPPER, "turned off in the instance");
+    require(!usesWrapper(R"({"launcher":{"enableCommands":false,"wrapperCommand":"/toolscreen-wrapper.exe"}})"), "a wrapper that is turned off is not used");
+    const std::string ours = R"({"enableCommands":true,"wrapperCommand":"/toolscreen-wrapper.exe"})";
+    require(usesWrapper("{}", ours) && usesWrapper(R"({"launcher":{"enableCommands":true}})", ours) && usesWrapper(R"({"launcher":{"wrapperCommand":null}})", ours),
+            "the wrapper of the settings is used");
+    require(!usesWrapper(R"({"launcher":{"enableCommands":false}})", ours) && !usesWrapper(R"({"launcher":{"wrapperCommand":"a"}})", ours) &&
+                !usesWrapper("{}", R"({"enableCommands":false,"wrapperCommand":"/toolscreen-wrapper.exe"})"),
+            "the instance hides the wrapper of the settings");
+
+    // Commands that are turned off do not become active, and come back with the uninstallation. Their order can change.
+    const auto sorted = [](const Json &json) { return nlohmann::json::parse(json.dump()); };
+    const std::string off = R"({"enableCommands":false,"preLaunchCommand":"D:/gone.bat","wrapperCommand":"off"})";
+    const std::string both = R"({"wrapperCommand":")" + WRAPPER + R"(","enableCommands":true})", hidden = R"({"preLaunchCommand":"cmd /c exit 0",)" + both.substr(1);
+    for (const auto &[before, settings, launcher] : {
+             std::tuple<std::string, std::string, std::string>("{}", off, hidden),
+             {R"({"enableCommands":null,"postExitCommand":"x"})", off, hidden},
+             {R"({"enableCommands":false,"preLaunchCommand":"D:/gone.bat","wrapperCommand":"mine","postExitCommand":"x"})", "{}", both},
+             {R"({"enableCommands":false,"wrapperCommand":"mine"})", R"({"enableCommands":true,"preLaunchCommand":"y"})", hidden}}) {
+        const auto old = R"({"launcher":)" + before + "}";
+        require(InstanceJson::needsCopy(Json::parse(old), Json::parse(settings), false), "a copy of commands that are turned off");
+        const auto root = install(old, settings);
+        require(sorted(root["launcher"]) == nlohmann::json::parse(launcher), ("hide " + before).c_str());
+        require(!InstanceJson::needsCopy(root, Json::parse(settings), true) && install(root.dump(), settings) == root, "reinstall with hidden commands");
+        auto turnedOff = root;
+        turnedOff["launcher"]["enableCommands"] = false;
+        require(!InstanceJson::needsCopy(turnedOff, Json::parse(settings), true) && sorted(install(turnedOff.dump(), settings)) == sorted(root),
+                "reinstall after the player turned the commands off");
+        require(sorted(uninstall(root, settings, old)["launcher"]) == nlohmann::json::parse(before), ("restore " + before).c_str());
+        auto changed = root;
+        changed["launcher"]["postExitCommand"] = "new";
+        const auto rest = uninstall(changed, settings, old)["launcher"];
+        require(rest["postExitCommand"] == "new" && rest["enableCommands"] == true && !rest.contains("wrapperCommand") &&
+                    rest.contains("preLaunchCommand") == root["launcher"].contains("preLaunchCommand"),
+                "changed commands stay, and the hidden ones stay hidden");
+    }
+    require(uninstall(install(R"({"launcher":{"enableCommands":false,"preLaunchCommand":"C:/Toolscreen.exe --prelaunch"}})"), "{}",
+                      R"({"launcher":{"enableCommands":false,"preLaunchCommand":"C:/Toolscreen.exe --prelaunch"}})")["launcher"].dump() == R"({"enableCommands":false})",
+            "our old pre-launch command does not come back");
+    require(!InstanceJson::needsCopy(Json::object(), Json::object(), false) && !InstanceJson::needsCopy(Json::object(), Json::parse(general), false), "no copy without a need");
+
+    // The player installs with commands turned on, turns them off, and installs again.
+    auto offLater = install(R"({"launcher":{"enableCommands":true,"preLaunchCommand":"P.bat","wrapperCommand":"mine"}})");
+    offLater["launcher"]["enableCommands"] = false;
+    require(InstanceJson::needsCopy(offLater, Json::object(), false), "a copy of commands that the player turned off later");
+    require(sorted(uninstall(install(offLater.dump()), "{}", offLater.dump())["launcher"]) ==
+                nlohmann::json::parse(R"({"enableCommands":false,"preLaunchCommand":"P.bat","wrapperCommand":"mine"})"),
+            "restore commands that the player turned off later");
+    // Our old pre-launch command had hidden the one of the settings.
+    const std::string offCommand = R"({"enableCommands":false,"preLaunchCommand":"D:/gone.bat"})";
+    const auto old = install(R"({"launcher":{"enableCommands":true,"preLaunchCommand":"\"$INST_DIR/Toolscreen.exe\" --prelaunch"}})", offCommand);
+    require(sorted(old["launcher"]) == nlohmann::json::parse(hidden) && uninstall(old, offCommand)["launcher"].empty(), "upgrade with commands that are turned off");
+    const std::string same = R"({"launcher":{"enableCommands":true,"wrapperCommand":"off"}})";
+    require(sorted(uninstall(install(same, off), off)) == nlohmann::json::parse(same), "the settings have the same wrapper, but it is turned off");
+    rejects([&] { install(R"({"launcher":{"enableCommands":true,"wrapperCommand":"sh -c %\"command\"%"}})"); }, "ATLauncher with one argument");
+    require(uninstall(InstanceJson::parse(R"({"launcher":{"enableCommands":true}})"))["launcher"]["enableCommands"] == true,
             "ATLauncher uninstall without a command changes nothing");
+}
+
+static void testCommandPath(const std::filesystem::path &root) {
+    using WrapperInstall::Limit;
+    namespace fs = std::filesystem;
+    const auto plain = root / "plain", spaces = root / L"with a space \u00c4", dollar = root / "a$b";
+    for (const auto &folder : {plain, spaces, dollar})
+        fs::create_directories(folder);
+    require(WrapperInstall::commandPath(spaces, Limit::None) == spaces.generic_u8string() + "/toolscreen-wrapper.exe" &&
+                WrapperInstall::commandPath(spaces, Limit::Dollar) == spaces.generic_u8string() + "/toolscreen-wrapper.exe",
+            "a path without a problem is not changed");
+    for (const auto &[folder, limit, character] : {std::tuple(spaces, Limit::Space, ' '), std::tuple(dollar, Limit::Dollar, '$')}) {
+        try {
+            const auto path = WrapperInstall::commandPath(folder, limit);
+            require(path.find(character) == path.npos && WrapperCommand::contains(path) && fs::equivalent(fs::u8path(path).parent_path(), folder),
+                    "the short path is the same folder");
+            std::cout << "Short path: " << path << '\n';
+        } catch (const WrapperCommand::Unsupported &error) {
+            // Windows can be set to create no short names.
+            using Problem = WrapperCommand::Unsupported::Problem;
+            require(error.problem == (limit == Limit::Space ? Problem::Space : Problem::Dollar) && error.what() == folder.u8string(), "names the folder");
+            std::cout << "No short path for " << folder.u8string() << '\n';
+        }
+    }
+    rejects([&] { WrapperInstall::commandPath(root / "missing $", Limit::Dollar); }, "a folder without a short path");
+}
+
+// The JAR has to write the same.
+static void printValues(const std::string &path) {
+    const auto line = [&](const InstanceCfg::Lines &lines) { return InstanceCfg::install(lines, {}, path, BRAND)[1]; };
+    std::cout << "Prism      " << line({"[General]", "ConfigVersion=1.2"}) << "\nMultiMC    " << line({"[General]"})
+              << "\nATLauncher " << InstanceJson::Json(WrapperCommand::withInAtLauncher("", path)).dump() << "\nModrinth   "
+              << WrapperCommand::with("", path, true) << '\n';
 }
 
 static void testRestartCommand(const std::filesystem::path &root) {
@@ -111,12 +223,17 @@ static void testInstanceRoot(const std::filesystem::path &root) {
             "Modrinth profiles are found by the same rule");
 }
 
-int main() {
+int main(int argc, char **) {
+    if (argc > 1) {
+        SetConsoleOutputCP(CP_UTF8);
+        for (const auto *user : {"Test User", "\xd0\x9a\xd0\xb8\xd1\x80\xd0\xb8\xd0\xbb\xd0\xbb \xc3\x84\x31"})
+            printValues("C:/Users/" + std::string(user) + "/.config/toolscreen/dlls/wrapper/toolscreen-wrapper.exe");
+        return 0;
+    }
     namespace fs = std::filesystem;
     auto root =
         fs::temp_directory_path() / (L"EasyInject parity \u914d\u7f6e " + std::to_wstring(GetCurrentProcessId()));
     try {
-        const std::string base = "\"$INST_DIR/Toolscreen.exe\" --prelaunch";
         require(LauncherSupport::isMinecraft("java net.minecraft.client.main.Main"), "vanilla entry point");
         require(LauncherSupport::isMinecraft("java net.fabricmc.loader.impl.launch.knot.KnotClient"),
                 "Fabric entry point");
@@ -161,105 +278,120 @@ int main() {
         require(!LauncherSupport::isAtLauncher("java -cp ATLauncher.jar AnotherApp"),
                 "do not mistake a classpath dependency for ATLauncher");
         testInstanceJson();
+        testCommandPath(root / "paths");
         testRestartCommand(root / "restart");
         testInstanceRoot(root / "roots");
         fs::create_directories(root / "profiles" / "quoted ' profile" / "minecraft");
         auto old = root / "app.db";
-        createDatabase(old, "CREATE TABLE profiles(path TEXT PRIMARY KEY, override_hook_pre_launch TEXT, memory "
-                            "INTEGER); INSERT INTO profiles VALUES('quoted '' profile',NULL,4096); INSERT INTO "
-                            "profiles VALUES('other','echo sentinel',1234);");
+        createDatabase(old, "CREATE TABLE settings(hook_wrapper TEXT); INSERT INTO settings VALUES(NULL); CREATE TABLE profiles("
+                            "path TEXT PRIMARY KEY, override_hook_pre_launch TEXT, override_hook_wrapper TEXT, override_hook_post_exit TEXT, "
+                            "memory INTEGER); INSERT INTO profiles VALUES('quoted '' profile',NULL,NULL,NULL,4096), ('other',"
+                            "'echo sentinel','gamescope --',NULL,1234), ('upgrade','\"C:\\a b\\Toolscreen.exe\" --prelaunch',NULL,'bye',1)");
         auto profile = Modrinth::detect(root / "profiles" / "quoted ' profile" / "minecraft");
         require(profile.has_value(), "legacy profile and minecraft subdirectory detection");
-        require(!Modrinth::expandsHookVariables(*profile), "legacy versions do not expand hook variables");
-        Modrinth::update(*profile, base);
-        Modrinth::update(*profile, base);
-        {
+        const auto hooks = [&](const char *path) {
             Modrinth::Database db(old);
-            require(scalar(db, "SELECT override_hook_pre_launch FROM profiles WHERE memory=4096") == base,
-                    "legacy install");
-            require(scalar(db, "SELECT override_hook_pre_launch FROM profiles WHERE path='other'") == "echo sentinel",
-                    "other profile unchanged");
-        }
-        Modrinth::update(*profile, std::nullopt);
-        {
-            Modrinth::Database db(old);
-            require(scalar(db, "SELECT override_hook_pre_launch IS NULL FROM profiles WHERE memory=4096") == "1",
-                    "legacy uninstall null");
-        }
-        Modrinth::update({old, "other"}, base);
-        {
-            Modrinth::Database db(old);
-            require(scalar(db, "SELECT override_hook_pre_launch FROM profiles WHERE path='other' AND memory=1234") ==
-                        base,
-                    "legacy install overwrites an existing hook");
-        }
-        rejects([&] { Modrinth::update({old, "missing"}, base); }, "missing profile rejected");
+            Modrinth::Statement query(db, "SELECT ifnull(override_hook_wrapper,'-')||'|'||ifnull(override_hook_pre_launch,'-')||'|'||"
+                                          "ifnull(override_hook_post_exit,'-') FROM profiles WHERE path=?");
+            query.bind(1, path);
+            require(query.row(), "legacy row");
+            return query.text(0);
+        };
+        const auto change = [](const Modrinth::Profile &target, bool installs) {
+            Modrinth::update(target, installs ? std::optional(WRAPPER) : std::nullopt, BRAND);
+        };
+        for (int i = 0; i < 2; ++i)
+            change(*profile, true);
+        require(hooks("quoted ' profile") == QUOTED + "|-|-" && hooks("other") == "gamescope --|echo sentinel|-", "legacy install");
+        change(*profile, false);
+        require(hooks("quoted ' profile") == "-|-|-", "legacy uninstall");
+        change({old, "other"}, true);
+        require(hooks("other") == "gamescope -- " + QUOTED + "|echo sentinel|-", "legacy install keeps the player's hooks");
+        change({old, "other"}, false);
+        require(hooks("other") == "gamescope --|echo sentinel|-", "legacy uninstall keeps the player's hooks");
+        change({old, "upgrade"}, true);
+        require(hooks("upgrade") == QUOTED + "|-|bye", "legacy upgrade");
+        Modrinth::checkSandbox(*profile);
+        rejects([&] { change({old, "missing"}, true); }, "missing profile rejected");
         // Current schema with JSONB and a custom profiles directory separate from app.db.
         auto modern = root / "settings" / "app.db";
         fs::create_directories(modern.parent_path());
         createDatabase(modern,
-                       "PRAGMA journal_mode=WAL; CREATE TABLE instances(id TEXT PRIMARY KEY,path TEXT); CREATE TABLE "
+                       "PRAGMA journal_mode=WAL; CREATE TABLE settings(hook_wrapper TEXT, sandbox BLOB); INSERT INTO settings VALUES("
+                       "'mangohud',jsonb('{\"mode\":\"never\"}')); CREATE TABLE instances(id TEXT PRIMARY KEY,path TEXT); CREATE TABLE "
                        "instance_launch_overrides(instance_id TEXT PRIMARY KEY,overrides BLOB); INSERT INTO instances "
-                       "VALUES('id1','custom'); INSERT INTO instances VALUES('id2','empty'); INSERT INTO "
-                       "instance_launch_overrides VALUES('id1',jsonb('{\"memory\":8192,\"hooks\":{\"pre_launch\":\"echo existing\",\"post_exit\":\"echo "
-                       "done\"},\"java\":\"ARM64\"}'));");
+                       "VALUES('id1','custom'),('id2','empty'),('id3','upgrade'); INSERT INTO instance_launch_overrides VALUES('id1',"
+                       "jsonb('{\"memory\":8192,\"hooks\":{\"pre_launch\":\"echo existing\",\"wrapper\":\"game\\\\ scope -f\",\"post_exit\":\"echo "
+                       "done\"},\"java\":\"ARM64\"}')),('id3',jsonb('{\"hooks\":{\"pre_launch\":\"\\\"$INST_DIR/Toolscreen.exe\\\" --prelaunch\"}}'));");
         fs::create_directories(root / "custom" / "profiles" / "custom");
         auto current = Modrinth::detect(root / "custom" / "profiles" / "custom", {modern});
         require(current.has_value(), "custom database discovery");
-        require(!Modrinth::expandsHookVariables(*current), "without a migrations table the app version is unknown");
-        {
-            Modrinth::Database db(modern, true);
-            db.exec("CREATE TABLE _sqlx_migrations(version BIGINT PRIMARY KEY); INSERT INTO _sqlx_migrations "
-                    "VALUES(20260611120000),(20260723120000)");
-            require(!Modrinth::expandsHookVariables(*current), "0.17.3 has the current schema but does not expand");
-            db.exec("INSERT INTO _sqlx_migrations VALUES(20260805120000)");
-        }
-        require(Modrinth::expandsHookVariables(*current), "0.18.0 and later expand hook variables");
         {
             std::ofstream stale(root / "custom" / "app.db");
             stale << "not a database";
         }
         require(Modrinth::detect(root / "custom" / "profiles" / "custom", {modern}).has_value(),
                 "stale adjacent database does not hide custom database");
-        Modrinth::update(*current, base);
-        {
+        const auto overrides = [&](const std::string &id) {
             Modrinth::Database db(modern);
-            auto j = Modrinth::Json::parse(
-                scalar(db, "SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id='id1'"));
-            require(j["hooks"]["pre_launch"] == base && j["hooks"]["post_exit"] == "echo done" && j["memory"] == 8192 &&
-                        j["java"] == "ARM64",
-                    "overwrite the existing hook and preserve JSONB siblings");
+            return Modrinth::Json::parse(
+                scalar(db, ("SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id='" + id + "'").c_str()));
+        };
+        const auto before = overrides("id1");
+        for (int i = 0; i < 2; ++i)
+            change(*current, true);
+        {
+            const auto j = overrides("id1");
+            require(j["hooks"]["wrapper"] == "game\\ scope -f " + QUOTED && j["hooks"]["pre_launch"] == "echo existing" &&
+                        j["hooks"]["post_exit"] == "echo done" && j["memory"] == 8192 && j["java"] == "ARM64",
+                    "keep the player's hooks and preserve JSONB siblings");
+            Modrinth::Database db(modern);
             require(scalar(db, "PRAGMA journal_mode") == "wal", "preserve WAL mode");
         }
-        Modrinth::update(*current, std::nullopt);
+        change(*current, false);
+        require(overrides("id1") == before, "current uninstall");
+        change({modern, "empty"}, true);
+        require(overrides("id2")["hooks"]["wrapper"] == "mangohud " + QUOTED, "the wrapper from the settings of the app is copied");
+        change({modern, "empty"}, false);
+        require(overrides("id2").dump() == "{}", "create missing overrides and clear empty hooks");
+        change({modern, "upgrade"}, true);
+        require(overrides("id3").dump() == R"({"hooks":{"wrapper":"mangohud \")" + WRAPPER + R"(\""}})", "current upgrade");
         {
-            Modrinth::Database db(modern);
-            auto j = Modrinth::Json::parse(
-                scalar(db, "SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id='id1'"));
-            require(!j["hooks"].contains("pre_launch") && j["hooks"]["post_exit"] == "echo done", "current uninstall");
+            Modrinth::Database db(modern, true);
+            db.exec("UPDATE instance_launch_overrides SET overrides=jsonb('{\"hooks\":{\"wrapper\":\"\"}}') WHERE instance_id='id3'");
         }
-        Modrinth::update({modern, "empty"}, base);
-        Modrinth::update({modern, "empty"}, std::nullopt);
-        {
-            Modrinth::Database db(modern);
-            require(scalar(db, "SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id='id2'") == "{}",
-                    "create missing overrides and clear empty hooks");
-        }
+        for (const bool installs : {true, false})
+            change({modern, "upgrade"}, installs);
+        require(overrides("id3").dump() == R"({"hooks":{"wrapper":""}})", "an empty hook hides the one of the settings");
+        const auto isSandboxed = [&](const char *instance, const char *app) {
+            Modrinth::Database db(modern, true);
+            db.exec(("UPDATE settings SET sandbox=" + std::string(app)).c_str());
+            db.exec(("UPDATE instance_launch_overrides SET overrides=jsonb_set(overrides,'$.sandbox',json('" + std::string(instance) +
+                     "')) WHERE instance_id='id1'").c_str());
+            try {
+                Modrinth::checkSandbox(*current);
+                return false;
+            } catch (const WrapperCommand::Unsupported &error) {
+                require(error.problem == WrapperCommand::Unsupported::Problem::Sandbox, "sandbox");
+                return true;
+            }
+        };
+        const char *never = R"(jsonb('{"mode":"never"}'))", *always = R"(jsonb('{"mode":"always"}'))", *unrecognized = R"(jsonb('{"mode":"unrecognized"}'))";
+        require(!isSandboxed("{}", never) && !isSandboxed("{}", "NULL") && isSandboxed("{}", always) && isSandboxed("{}", unrecognized),
+                "the sandbox setting of the app");
+        require(isSandboxed(R"({"mode":"always"})", never) && isSandboxed(R"({"mode":"unrecognized"})", never) &&
+                    !isSandboxed(R"({"mode":"never"})", always) && isSandboxed(R"({"mode":null,"allow_network":true})", always),
+                "the instance's own sandbox setting wins");
         {
             Modrinth::Database db(modern, true);
             db.exec("UPDATE instance_launch_overrides SET overrides=jsonb('{\"hooks\":[]}') WHERE instance_id='id1'");
         }
-        rejects([&] { Modrinth::update(*current, base); }, "malformed hooks rejected");
-        {
-            Modrinth::Database db(modern);
-            require(scalar(db, "SELECT json(overrides) FROM instance_launch_overrides WHERE instance_id='id1'") ==
-                        "{\"hooks\":[]}",
-                    "rollback on invalid overrides");
-        }
+        rejects([&] { change(*current, true); }, "malformed hooks rejected");
+        require(overrides("id1").dump() == "{\"hooks\":[]}", "rollback on invalid overrides");
         {
             Modrinth::Database lock(modern, true);
             lock.exec("BEGIN IMMEDIATE");
-            rejects([&] { Modrinth::update({modern, "empty"}, base); }, "busy database fails without overwrite");
+            rejects([&] { change({modern, "empty"}, true); }, "busy database fails without overwrite");
             lock.exec("ROLLBACK");
         }
         rejects([&] { Modrinth::Database db(root / "missing.db", true); }, "no accidental database creation");
@@ -277,8 +409,8 @@ int main() {
         require(!LauncherSupport::isGdLauncher(root / "gd") && !LauncherSupport::isGdLauncher(root / "mcsr"),
                 "ATLauncher and MCSR instances are not GDLauncher ones");
         fs::remove_all(root);
-        std::cout << "PASS: launcher detection, legacy/current Modrinth, Unicode/custom "
-                     "paths, JSONB preservation, uninstall, hook overwrite, missing/locked/invalid databases\n";
+        std::cout << "PASS: launcher detection, ATLauncher, short paths, legacy/current Modrinth, Unicode/custom "
+                     "paths, JSONB preservation, uninstall, sandbox, missing/locked/invalid databases\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "FAIL: " << e.what() << "; fixtures at " << root.u8string() << '\n';

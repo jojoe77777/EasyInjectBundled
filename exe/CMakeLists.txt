@@ -40,6 +40,8 @@ file(GLOB CUSTOM_SUPPORT_RESOURCE_FILES CONFIGURE_DEPENDS
     "${CUSTOM_DLL_DIR}/*.json"
     "${CUSTOM_DLL_DIR}/*.JSON"
 )
+# Starts the game for the launcher. It is not a DLL, so nothing injects it.
+set(WRAPPER_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../custom-wrapper/toolscreen-wrapper.exe")
 set(ARCHITECTURE_PAYLOAD_FILES
     "${CUSTOM_DLL_DIR}/Toolscreen_x64.dll"
     "${CUSTOM_DLL_DIR}/Toolscreen_arm64.dll"
@@ -102,6 +104,7 @@ endforeach()
 foreach(_resource IN LISTS CUSTOM_SUPPORT_RESOURCE_FILES)
     append_embed_dll("${_resource}")
 endforeach()
+append_embed_dll("${WRAPPER_FILE}")
 
 set(EMBED_DLL_INDEX_FILE "${CMAKE_CURRENT_BINARY_DIR}/embedded_dll_index.txt")
 set(EMBED_DLL_RESOURCE_LINES "")

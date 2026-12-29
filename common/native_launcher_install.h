@@ -20,6 +20,8 @@ static std::vector<fs::path> modrinthDatabases() {
     return paths;
 }
 static InstallerTexts::Failure modrinthFailure(const std::exception &e) {
+    if (dynamic_cast<const WrapperCommand::Unsupported *>(&e))
+        return InstallerTexts::failureOf(e);
     return {InstallerTexts::Failure::Reason::Modrinth, InstallerTexts::decode(e.what())};
 }
 // Returns false after telling the user why this folder cannot be installed into.
@@ -42,28 +44,63 @@ static bool checkInstance(const fs::path &instanceDir) {
     InstallerWindow::show(InstallerTexts::setup(brand()));
     return false;
 }
-static std::optional<int> installModrinth(const fs::path &instanceDir, const fs::path &stableExe) {
+static InstanceConfig::InstallResult changeModrinth(const Modrinth::Profile &profile, const fs::path &wrapperDir) {
     try {
-        auto profile = Modrinth::detect(instanceDir, modrinthDatabases());
-        if (!profile)
-            return {};
-        // Modrinth's app directory can be moved, so avoid an absolute path where the app allows it.
-        const std::string exe = Modrinth::expandsHookVariables(*profile)
-                                    ? "$INST_DIR/" + stableExe.lexically_relative(instanceDir).generic_u8string()
-                                    : stableExe.u8string();
-        Modrinth::update(*profile, "\"" + exe + "\" --prelaunch");
-        InstanceConfig::ensurePrelaunchTxtExists();
-        showInstallSuccessDialogWithUninstall({}, instanceDir, [profile] {
-            try {
-                Modrinth::update(*profile, std::nullopt);
-                return InstanceConfig::InstallResult{true};
-            } catch (const std::exception &e) {
-                return InstanceConfig::InstallResult{false, modrinthFailure(e)};
-            }
-        });
-        return 0;
+        std::optional<std::string> path;
+        if (!wrapperDir.empty()) {
+            Modrinth::checkSandbox(profile);
+            path = WrapperInstall::commandPath(wrapperDir, WrapperInstall::Limit::Dollar);
+        }
+        Modrinth::update(profile, path, InstanceConfig::installerName());
+        return {true};
     } catch (const std::exception &e) {
-        InstallerWindow::show(InstallerTexts::installFailed(brand(), modrinthFailure(e)));
-        return 1;
+        return {false, modrinthFailure(e)};
     }
+}
+// Returns false after telling the user why this instance cannot have our wrapper command. Changes nothing.
+static bool checkCommand(const fs::path &instanceDir, const fs::path &wrapperDir) {
+    std::optional<Modrinth::Profile> profile;
+    try {
+        profile = Modrinth::detect(instanceDir, modrinthDatabases());
+        if (profile) {
+            Modrinth::checkSandbox(*profile);
+            WrapperInstall::commandPath(wrapperDir, WrapperInstall::Limit::Dollar);
+        } else if (fs::exists(instanceDir / L"instance.cfg")) {
+            InstanceConfig::installedCfg(instanceDir / L"instance.cfg", wrapperDir);
+        } else {
+            InstanceConfig::installedJson(instanceDir / L"instance.json", wrapperDir);
+        }
+        return true;
+    } catch (const std::exception &e) {
+        InstallerWindow::show(InstallerTexts::installFailed(brand(), profile ? modrinthFailure(e) : InstallerTexts::failureOf(e)));
+        return false;
+    }
+}
+// Sets the wrapper command of the instance and removes the pre-launch command of older versions. Returns the exit code.
+static int installCommand(const fs::path &instanceDir, const fs::path &wrapperDir) {
+    const fs::path cfgFile = instanceDir / L"instance.cfg", jsonFile = instanceDir / L"instance.json";
+    const auto show = [&](const InstanceConfig::InstallResult &result, const fs::path &file,
+                          std::function<InstanceConfig::InstallResult()> uninstall = {}) {
+        if (result.success) {
+            InstanceConfig::ensurePrelaunchTxtExists();
+            showInstallSuccessDialogWithUninstall(file, instanceDir, uninstall);
+        } else if (!result.cancelled) {
+            InstallerWindow::show(InstallerTexts::installFailed(brand(), result.failure));
+        }
+        return result.success ? 0 : 1;
+    };
+    std::optional<Modrinth::Profile> profile;
+    try {
+        profile = Modrinth::detect(instanceDir, modrinthDatabases());
+    } catch (const std::exception &e) {
+        return show({false, modrinthFailure(e)}, {});
+    }
+    if (profile)
+        return show(changeModrinth(*profile, wrapperDir), {}, [profile] { return changeModrinth(*profile, {}); });
+    if (fs::exists(cfgFile)) {
+        const int exitCode = show(InstanceConfig::changeCfgWithLaunchersClosed(cfgFile, wrapperDir), cfgFile);
+        InstanceConfig::restartLaunchers();
+        return exitCode;
+    }
+    return show(InstanceConfig::changeJson(jsonFile, wrapperDir), jsonFile);
 }

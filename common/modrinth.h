@@ -2,6 +2,7 @@
 #include "../third_party/nlohmann/json.hpp"
 #include "../third_party/sqlite/sqlite3.h"
 #include "launcher_support.h"
+#include "wrapper_command.h"
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -65,6 +66,7 @@ class Statement {
             throw std::runtime_error(sqlite3_errmsg(db_));
         return rc == SQLITE_ROW;
     }
+    bool isNull(int column) { return sqlite3_column_type(stmt_, column) == SQLITE_NULL; }
     std::string text(int column) {
         const auto *value = sqlite3_column_text(stmt_, column);
         return value ? reinterpret_cast<const char *>(value) : "";
@@ -75,16 +77,11 @@ inline bool currentSchema(Database &db) {
     Statement query(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance_launch_overrides'");
     return query.row();
 }
-// Modrinth App 0.17.4 and later expand variables such as $INST_DIR in hooks. The database does not record the
-// app version, and 0.17.3 has the same migrations as 0.17.4, so look for a later migration.
-inline bool expandsHookVariables(const Profile &profile) {
-    try {
-        Database db(profile.database);
-        Statement query(db, "SELECT 1 FROM _sqlx_migrations WHERE version >= 20260805120000");
-        return query.row();
-    } catch (const std::exception &) {
-        return false;
-    }
+inline bool hasColumn(Database &db, const char *table, const char *column) {
+    Statement query(db, "SELECT 1 FROM pragma_table_info(?) WHERE name=?");
+    query.bind(1, table);
+    query.bind(2, column);
+    return query.row();
 }
 inline bool contains(Database &db, const std::string &path) {
     Statement query(db,
@@ -115,56 +112,106 @@ inline std::optional<Profile> detect(const fs::path &directory, const std::vecto
     return {};
 }
 
-// Overwrites any existing pre-launch hook, or clears it when command is empty.
+struct Instance {
+    std::string id;
+    Json overrides = Json::object(); // In the current schema.
+};
+inline Instance read(Database &db, const Profile &profile) {
+    const bool current = currentSchema(db);
+    Statement query(db, current ? "SELECT i.id, json(o.overrides) FROM instances i LEFT JOIN "
+                                  "instance_launch_overrides o ON o.instance_id=i.id WHERE i.path=?"
+                                : "SELECT path FROM profiles WHERE path=?");
+    query.bind(1, profile.path);
+    if (!query.row())
+        throw std::runtime_error("Modrinth instance was not found in its database");
+    Instance instance{query.text(0)};
+    if (!current)
+        return instance;
+    auto text = query.text(1);
+    if (!text.empty() && text != "null")
+        instance.overrides = Json::parse(text);
+    if (!instance.overrides.is_object())
+        throw std::runtime_error("Invalid Modrinth launch overrides");
+    if (instance.overrides.contains("hooks") && !instance.overrides["hooks"].is_object())
+        throw std::runtime_error("Invalid Modrinth hooks");
+    return instance;
+}
+
+// A sandboxed instance does not start with a wrapper command.
+inline void checkSandbox(const Profile &profile) {
+    Database db(profile.database);
+    const auto readMode = [](const Json &sandbox) {
+        const bool hasMode = sandbox.is_object() && sandbox.contains("mode") && sandbox["mode"].is_string();
+        return hasMode ? sandbox["mode"].get<std::string>() : "";
+    };
+    const auto overrides = read(db, profile).overrides;
+    auto mode = overrides.contains("sandbox") ? readMode(overrides["sandbox"]) : "";
+    if (mode.empty() && hasColumn(db, "settings", "sandbox")) {
+        Statement query(db, "SELECT json(sandbox) FROM settings LIMIT 1");
+        if (query.row())
+            mode = readMode(Json::parse(query.text(0), nullptr, false));
+    }
+    if (!mode.empty() && mode != "never")
+        throw WrapperCommand::Unsupported(WrapperCommand::Unsupported::Problem::Sandbox);
+}
+
+// The app takes a hook from its own settings while the instance has none. No path uninstalls.
 // Read-modify-write under one writer transaction so another app cannot lose
 // unrelated launch overrides between our SELECT and UPDATE. WAL remains intact.
-inline void update(const Profile &profile, const std::optional<std::string> &command) {
+inline void update(const Profile &profile, const std::optional<std::string> &path, const std::string &brand) {
     Database db(profile.database, true);
     db.exec("BEGIN IMMEDIATE");
     try {
-        bool current = currentSchema(db);
-        std::string id;
-        Json overrides = Json::object();
-        {
-            Statement query(db, current ? "SELECT i.id, json(o.overrides) FROM instances i LEFT JOIN "
-                                          "instance_launch_overrides o ON o.instance_id=i.id WHERE i.path=?"
-                                        : "SELECT path FROM profiles WHERE path=?");
+        const bool current = currentSchema(db);
+        auto [id, overrides] = read(db, profile);
+        auto &hooks = overrides["hooks"];
+        if (!current) {
+            Statement query(db, "SELECT override_hook_wrapper, override_hook_pre_launch FROM profiles WHERE path=?");
             query.bind(1, profile.path);
-            if (!query.row())
-                throw std::runtime_error("Modrinth instance was not found in its database");
-            id = query.text(0);
-            if (current) {
-                auto text = query.text(1);
-                if (!text.empty() && text != "null")
-                    overrides = Json::parse(text);
-                if (!overrides.is_object())
-                    throw std::runtime_error("Invalid Modrinth launch overrides");
-                if (overrides.contains("hooks") && !overrides["hooks"].is_object())
-                    throw std::runtime_error("Invalid Modrinth hooks");
-            }
+            query.row();
+            if (!query.isNull(0))
+                hooks["wrapper"] = query.text(0);
+            if (!query.isNull(1))
+                hooks["pre_launch"] = query.text(1);
         }
+        std::string general;
+        if (hasColumn(db, "settings", "hook_wrapper")) {
+            Statement query(db, "SELECT hook_wrapper FROM settings LIMIT 1");
+            if (query.row())
+                general = WrapperCommand::without(query.text(0), true);
+        }
+        const auto has = [&](const char *name) { return hooks.contains(name) && hooks[name].is_string(); };
+        const auto wrapper = has("wrapper") ? hooks["wrapper"].get<std::string>() : general;
+        if (path) {
+            hooks["wrapper"] = WrapperCommand::with(wrapper, *path, true);
+        } else if (has("wrapper") && WrapperCommand::contains(wrapper, true)) {
+            const auto own = WrapperCommand::without(wrapper, true);
+            if (own == general)
+                hooks.erase("wrapper");
+            else
+                hooks["wrapper"] = own;
+        }
+        if (has("pre_launch") && WrapperCommand::isOurPreLaunch(hooks["pre_launch"].get<std::string>(), brand, true))
+            hooks.erase("pre_launch");
         if (current) {
-            if (command) {
-                if (!overrides.contains("hooks"))
-                    overrides["hooks"] = Json::object();
-                overrides["hooks"]["pre_launch"] = *command;
-            } else if (overrides.contains("hooks")) {
-                overrides["hooks"].erase("pre_launch");
-                if (overrides["hooks"].empty())
-                    overrides.erase("hooks");
-            }
+            if (hooks.empty())
+                overrides.erase("hooks");
             Statement write(db, "INSERT INTO instance_launch_overrides(instance_id,overrides) VALUES(?,jsonb(?)) ON "
                                 "CONFLICT(instance_id) DO UPDATE SET overrides=excluded.overrides");
             write.bind(1, id);
             write.bind(2, overrides.dump());
             write.row();
         } else {
-            Statement write(db, "UPDATE profiles SET override_hook_pre_launch=? WHERE path=?");
-            if (command)
-                write.bind(1, *command);
-            else
-                write.null(1);
-            write.bind(2, profile.path);
+            Statement write(db, "UPDATE profiles SET override_hook_wrapper=?, override_hook_pre_launch=? WHERE path=?");
+            int index = 0;
+            for (const auto *name : {"wrapper", "pre_launch"}) {
+                ++index;
+                if (has(name))
+                    write.bind(index, hooks[name].get<std::string>());
+                else
+                    write.null(index);
+            }
+            write.bind(3, profile.path);
             write.row();
         }
         db.exec("COMMIT");

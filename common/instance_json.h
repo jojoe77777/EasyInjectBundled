@@ -1,6 +1,8 @@
 #pragma once
 #include "../third_party/nlohmann/json.hpp"
+#include "wrapper_command.h"
 
+// instance.json of ATLauncher, and configs/ATLauncher.json for all instances. A command that is missing in the instance comes from there.
 namespace InstanceJson {
 using Json = nlohmann::ordered_json;
 
@@ -12,33 +14,103 @@ inline Json parse(const std::string& text) {
     return root;
 }
 
-inline std::string preLaunchCommand(const Json& root) {
-    if (!root.contains("launcher")) return {};
-    const auto& launcher = root["launcher"];
-    if (!launcher.contains("preLaunchCommand") || launcher["preLaunchCommand"].is_null()) return {};
-    return launcher["preLaunchCommand"].get<std::string>();
+inline bool has(const Json& settings, const char* key) { return settings.contains(key) && settings[key].is_string(); }
+inline std::string text(const Json& settings, const char* key) { return has(settings, key) ? settings[key].get<std::string>() : ""; }
+inline bool hasCommand(const Json& settings, const char* key) { return !WrapperCommand::trim(text(settings, key)).empty(); }
+inline Json launcherOf(const Json& root) { return root.value("launcher", Json::object()); }
+
+inline const char* const COMMANDS[] = {"preLaunchCommand", "postExitCommand", "wrapperCommand"};
+// Hides a command of ATLauncher.json. ATLauncher cannot start an instance whose command is an empty string.
+constexpr const char* NO_COMMAND = "cmd /c exit 0";
+
+inline bool isEnabled(const Json& instance, const Json& launcher) {
+    for (const auto* settings : {&instance, &launcher})
+        if (settings->contains("enableCommands") && (*settings)["enableCommands"].is_boolean()) return (*settings)["enableCommands"].get<bool>();
+    return false;
 }
 
-inline bool hasCommand(const Json& launcher, const char* key) {
-    return launcher.contains(key) && launcher[key].is_string() &&
-        launcher[key].get_ref<const std::string&>().find_first_not_of(" \t\r\n") != std::string::npos;
+inline std::string activeWrapper(const Json& launcher, const Json& general) {
+    return isEnabled(launcher, general) ? text(has(launcher, "wrapperCommand") ? launcher : general, "wrapperCommand") : "";
 }
 
-// An empty command uninstalls. ATLauncher cannot start an instance whose command is an empty string, and
-// uses its global settings for keys that are missing.
-inline std::string update(Json root, const std::string& command) {
-    const bool installing = !command.empty();
-    if (installing && !root.contains("launcher")) root["launcher"] = Json::object();
-    if (root.contains("launcher")) {
-        auto& launcher = root["launcher"];
-        if (installing) {
-            launcher["preLaunchCommand"] = command;
-            launcher["enableCommands"] = true;
-        } else if (launcher.erase("preLaunchCommand") && !hasCommand(launcher, "postExitCommand") &&
-                   !hasCommand(launcher, "wrapperCommand")) {
-            launcher.erase("enableCommands");
+// Whether ATLauncher starts this instance with our wrapper command.
+inline bool usesWrapper(const Json& root, const Json& general) {
+    return WrapperCommand::containsInAtLauncher(activeWrapper(launcherOf(root), general));
+}
+
+// An installation turns the commands on. If the player has turned them off, their texts must not become active, so they leave the
+// file, and uninstall needs a copy of it.
+inline bool needsCopy(const Json& root, const Json& general, bool hasCopy) {
+    const auto launcher = launcherOf(root);
+    if (isEnabled(launcher, general) || (hasCopy && WrapperCommand::containsInAtLauncher(text(launcher, "wrapperCommand")))) return false;
+    for (const auto* key : COMMANDS)
+        if (has(launcher, key) || has(general, key)) return true;
+    return false;
+}
+
+inline std::string write(const Json& root) { return root.dump(4) + "\n"; }
+
+inline std::string install(Json root, const Json& general, const std::string& path, const std::string& brand) {
+    if (!root.contains("launcher")) root["launcher"] = Json::object();
+    auto& launcher = root["launcher"];
+    if (!isEnabled(launcher, general)) {
+        for (const auto* key : {"preLaunchCommand", "postExitCommand"}) {
+            if (has(launcher, key)) launcher.erase(key);
+            if (has(general, key)) launcher[key] = NO_COMMAND;
         }
     }
-    return root.dump(4) + "\n";
+    launcher["wrapperCommand"] = WrapperCommand::withInAtLauncher(activeWrapper(launcher, general), path);
+    launcher["enableCommands"] = true;
+    if (WrapperCommand::isOurPreLaunch(text(launcher, "preLaunchCommand"), brand)) {
+        launcher.erase("preLaunchCommand");
+        // An older version turned the commands on for its own one.
+        if (has(general, "preLaunchCommand") && !isEnabled(Json::object(), general)) launcher["preLaunchCommand"] = NO_COMMAND;
+    }
+    return write(root);
+}
+
+inline bool hasOnlyOurCommands(const Json& launcher) {
+    for (const auto* key : {"preLaunchCommand", "postExitCommand"})
+        if (has(launcher, key) && text(launcher, key) != NO_COMMAND) return false;
+    const auto wrapper = text(launcher, "wrapperCommand");
+    return WrapperCommand::containsInAtLauncher(wrapper) && WrapperCommand::withoutInAtLauncher(wrapper).empty();
+}
+
+// before is the copy for which needsCopy asked, or null.
+inline std::string uninstall(Json root, const Json& general, const std::string& brand, const Json& before = nullptr) {
+    if (!root.contains("launcher")) return write(root);
+    auto& launcher = root["launcher"];
+    if (before.is_object() && hasOnlyOurCommands(launcher)) {
+        const auto old = launcherOf(before);
+        const auto restore = [&](const char* key) {
+            launcher.erase(key);
+            if (old.contains(key) && text(old, key) != NO_COMMAND) launcher[key] = old[key];
+        };
+        restore("enableCommands");
+        for (const auto* key : COMMANDS) restore(key);
+        if (WrapperCommand::isOurPreLaunch(text(launcher, "preLaunchCommand"), brand)) launcher.erase("preLaunchCommand");
+        const auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        if (has(launcher, "wrapperCommand") && own.empty()) launcher.erase("wrapperCommand");
+        else if (WrapperCommand::containsInAtLauncher(text(launcher, "wrapperCommand"))) launcher["wrapperCommand"] = own;
+        return write(root);
+    }
+    bool isFound = false;
+    if (WrapperCommand::containsInAtLauncher(text(launcher, "wrapperCommand"))) {
+        isFound = true;
+        const auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        if (own.empty() || own == WrapperCommand::withoutInAtLauncher(activeWrapper(Json::object(), general))) launcher.erase("wrapperCommand");
+        else launcher["wrapperCommand"] = own;
+    }
+    if (WrapperCommand::isOurPreLaunch(text(launcher, "preLaunchCommand"), brand)) {
+        isFound = true;
+        launcher.erase("preLaunchCommand");
+    }
+    const bool isHidden = text(launcher, "preLaunchCommand") == NO_COMMAND;
+    const bool hasCommands = (hasCommand(launcher, "preLaunchCommand") && !isHidden) || hasCommand(launcher, "postExitCommand") || hasCommand(launcher, "wrapperCommand");
+    if (isFound && !hasCommands) {
+        launcher.erase("enableCommands");
+        if (isHidden) launcher.erase("preLaunchCommand");
+    }
+    return write(root);
 }
 }

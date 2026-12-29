@@ -209,7 +209,7 @@ static int runWatcherMode(const WatcherProcess::Launcher& launcher, ULONGLONG st
     logWatcher("Our PID: " + std::to_string(GetCurrentProcessId()));
 
     const ULONGLONG startTime = GetTickCount64();
-    const WatcherProcess::Turn turn(getWatcherInstance(), instanceRoot);
+    const WatcherProcess::Turn turn(getWatcherInstance(instanceRoot), instanceRoot);
     GameSearch search(targetDirs, thisInstId, started);
 
     // This wait can last long after a failed launch.

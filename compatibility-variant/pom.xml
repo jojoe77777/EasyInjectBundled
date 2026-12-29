@@ -36,6 +36,7 @@
             <resource><directory>${root.dir}</directory><includes><include>branding.properties</include></includes><filtering>false</filtering></resource>
             <resource><directory>${root.dir}/custom-dlls</directory><targetPath>dlls</targetPath><includes><include>*.dll</include><include>*.json</include></includes><excludes><exclude>Toolscreen.dll</exclude></excludes></resource>
             <resource><directory>${root.dir}/custom-macos</directory><targetPath>macos</targetPath><includes><include>Toolscreen-macos.zip</include></includes></resource>
+            <resource><directory>${root.dir}/custom-wrapper</directory><targetPath>wrapper</targetPath><includes><include>toolscreen-wrapper.exe</include></includes></resource>
             <resource><directory>${root.dir}/fonts</directory><targetPath>fonts</targetPath></resource>
             <resource><directory>${root.dir}/src/main/resources</directory></resource>
         </resources>
@@ -97,6 +98,9 @@
                                 <available file="${root.dir}/src/main/resources/dlls/liblogger_x64.dll" type="file" />
                                 <available file="${root.dir}/src/main/resources/dlls/liblogger_arm64.dll" type="file" />
                             </and></not></condition>
+                        </fail>
+                        <fail message="Packaging requires custom-wrapper/toolscreen-wrapper.exe">
+                            <condition><not><available file="${root.dir}/custom-wrapper/toolscreen-wrapper.exe" type="file" /></not></condition>
                         </fail>
                     </target></configuration>
                 </execution>

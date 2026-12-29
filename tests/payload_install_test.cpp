@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "../common/payload_install.h"
 #include "../common/watcher_process.h"
+#include "../common/wrapper_install.h"
 #include <algorithm>
 #include <atomic>
 #include <iostream>
@@ -118,6 +119,137 @@ static void testScannedPayloads(const fs::path& root, int holdMs, int attempt = 
     require(holdMs > 1000 ? result.directory.parent_path() == shared : result.directory == shared, "unexpected directory for scanned files");
 }
 
+// The folder that all instances share: a game and a wrapper use its files while a new version is installed.
+static void testWrapperFolder(const fs::path& root, const std::wstring& self) {
+    wchar_t system[MAX_PATH];
+    GetSystemDirectoryW(system, MAX_PATH);
+    const auto dll = read(fs::path(system) / L"version.dll"), program = read(self);
+    const auto version = [&](uint8_t number) {
+        auto files = std::vector<WrapperInstall::File>{{L"x64\\Toolscreen.dll", dll}, {L"x64\\layer.json", {number}},
+                                                       {L"arm64\\Toolscreen.dll", {number}}, {L"Toolscreen.exe", {number}},
+                                                       {L"toolscreen-wrapper.exe", program}};
+        files.front().data.push_back(number); // The program and the DLL still work with it.
+        files.back().data.push_back(number);
+        return files;
+    };
+    const auto folder = root / L"100% \u914d\u7f6e" / L"wrapper";
+    const auto count = [&] {
+        size_t files = 0;
+        for (const auto& entry : fs::recursive_directory_iterator(folder)) files += entry.is_regular_file();
+        return files;
+    };
+    const auto has = [&](const std::vector<WrapperInstall::File>& files) {
+        return std::all_of(files.begin(), files.end(), [&](const auto& file) { return read(folder / file.name) == file.data; });
+    };
+    const auto install = [&](const std::vector<WrapperInstall::File>& files) { WrapperInstall::install(folder, files, L"Toolscreen.jar"); };
+
+    install(version(1));
+    require(has(version(1)) && count() == 5, "a new wrapper folder");
+    std::ofstream(folder / L"Toolscreen.jar") << "jar";
+    std::ofstream(folder / L"x64" / L"Toolscreen.dll.old-3") << "old";
+    std::ofstream(folder / L"no-update-check") << "";
+    const auto time = fs::last_write_time(folder / L"toolscreen-wrapper.exe");
+    install(version(1));
+    require(has(version(1)) && count() == 6 && fs::last_write_time(folder / L"toolscreen-wrapper.exe") == time,
+            "the same version only removes the other helper and old files");
+
+    HMODULE loaded = LoadLibraryW((folder / L"x64" / L"Toolscreen.dll").c_str());
+    std::wstring command = L"\"" + (folder / L"toolscreen-wrapper.exe").wstring() + L"\" --sleep";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    require(loaded && CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process),
+            "use the installed files");
+    std::string error;
+    try {
+        install(version(2));
+        require(has(version(2)) && count() == 8 && fs::exists(folder / L"toolscreen-wrapper.exe.old-1"), "files in use are renamed");
+        install(version(3));
+        require(has(version(3)) && count() == 8, "a second update while the first files are still in use");
+
+        // Nothing can rename a file that a program does not share.
+        HANDLE held = CreateFileW((folder / L"Toolscreen.exe").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        std::ofstream(folder / L"Toolscreen.jar") << "jar";
+        fs::path named;
+        try {
+            install(version(4));
+        } catch (const ConfigFile::Error& e) {
+            named = e.file;
+        }
+        CloseHandle(held);
+        require(named == folder / L"Toolscreen.exe", "the error names the file");
+        require(has(version(3)) && fs::exists(folder / L"Toolscreen.jar"), "a failed installation leaves the version from before");
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    FreeLibrary(loaded);
+    TerminateProcess(process.hProcess, 0);
+    WaitForSingleObject(process.hProcess, 10000);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    require(error.empty(), error.c_str());
+
+    std::vector<std::thread> installers;
+    std::atomic<int> failed = 0;
+    for (const uint8_t number : {5, 6, 5, 6})
+        installers.emplace_back([&, number] {
+            try {
+                install(version(number));
+            } catch (const std::exception&) {
+                ++failed;
+            }
+        });
+    for (auto& installer : installers) installer.join();
+    require(failed == 0 && (has(version(5)) || has(version(6))), "installers at the same time do not mix their versions");
+    install(version(7));
+    require(has(version(7)) && count() == 6, "nothing is left of the older versions");
+    {
+        const WrapperInstall::Lock lock;
+        bool isBusy = false;
+        std::thread([&] {
+            try {
+                const WrapperInstall::Lock second(100);
+            } catch (const std::exception&) {
+                isBusy = true;
+            }
+        }).join();
+        require(isBusy, "the wait for another installation ends");
+    }
+}
+
+// A launcher can start the wrapper at any moment, also while a virus scanner holds the new one.
+static void testWrapperStaysInPlace(const fs::path& root, int attempt = 1) {
+    const auto folder = root / (L"in place " + std::to_wstring(attempt)), wrapper = folder / L"toolscreen-wrapper.exe", added = folder / L"toolscreen-wrapper.exe.new-1";
+    const auto install = [&](uint8_t number) {
+        WrapperInstall::install(folder, {{L"Toolscreen.exe", {number}}, {L"toolscreen-wrapper.exe", {number}}}, L"Toolscreen.jar");
+    };
+    install(1);
+    std::atomic<bool> started = false, done = false;
+    int there = 0, missing = 0;
+    HANDLE held = INVALID_HANDLE_VALUE;
+    std::thread scanner([&] {
+        for (started = true; !done && held == INVALID_HANDLE_VALUE;)
+            held = CreateFileW(added.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (held == INVALID_HANDLE_VALUE) return;
+        for (const auto end = GetTickCount64() + 1000; GetTickCount64() < end; Sleep(1)) ++(WrapperInstall::isThere(wrapper) ? there : missing);
+        CloseHandle(held);
+    });
+    while (!started) Sleep(1);
+    std::string error;
+    try {
+        install(2);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    done = true;
+    scanner.join();
+    require(error.empty(), error.c_str());
+    require(read(wrapper) == std::vector<uint8_t>{2} && std::distance(fs::directory_iterator(folder), fs::directory_iterator()) == 2, "the new wrapper is installed");
+    if (held == INVALID_HANDLE_VALUE && attempt < 30) return testWrapperStaysInPlace(root, attempt + 1);
+    require(held != INVALID_HANDLE_VALUE, "the new wrapper was not held");
+    std::cout << "The wrapper was missing in " << missing << " of " << there + missing << " checks\n";
+    require(missing * 10 < there, "the wrapper is missing during the wait");
+}
+
 // Runs this program as a pre-launch command and reads its output to the end, as ATLauncher does.
 static void testWatcherReleasesPipe(const fs::path& root, const std::wstring& self) {
     SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
@@ -164,6 +296,10 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(8000);
         return 0;
     }
+    if (mode == L"--sleep") {
+        Sleep(30000);
+        return 0;
+    }
     if (mode == L"--launcher") {
         const auto directory = fs::current_path();
         if (!WatcherProcess::spawn(L"\"" + std::wstring(self) + L"\" --watcher", directory, directory / L"watcher-stdio.log")) return 1;
@@ -179,8 +315,10 @@ int wmain(int argc, wchar_t** argv) {
         testWaitUntilLoadable(root);
         testScannedPayloads(root, 200);
         testScannedPayloads(root, 8000);
+        testWrapperFolder(root, self);
+        testWrapperStaysInPlace(root);
         testWatcherReleasesPipe(root, self);
-        std::cout << "PASS: shared payload directory, loaded DLLs, watcher output handles\n";
+        std::cout << "PASS: shared payload directory, loaded DLLs, wrapper folder with files in use, watcher output handles\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         status = 1;

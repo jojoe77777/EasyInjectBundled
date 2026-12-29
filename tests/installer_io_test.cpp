@@ -9,17 +9,17 @@ static void require(bool pass, const char* message) { if (!pass) throw std::runt
 int main(int argc, char**) {
     if (argc > 1) { Sleep(30000); return 0; }
     try {
-        const std::string command = "\"$INST_DIR/a b.exe\" --prelaunch\\path\nnext";
-        auto root = InstanceJson::parse(R"({"preLaunchCommand":"outside","other":{"enableCommands":false},"launcher":{"memory":4096,"preLaunchCommand":"old"}})");
-        auto updated = InstanceJson::parse(InstanceJson::update(root, command));
-        require(InstanceJson::preLaunchCommand(updated) == command, "JSON command round trip");
-        require(updated["other"] == root["other"] && updated["preLaunchCommand"] == "outside", "JSON scope");
+        using InstanceJson::Json;
+        const std::string wrapper = "C:/\xe9\x85\x8d\\path\"/toolscreen-wrapper.exe";
+        const auto install = [&](const Json& json) { return InstanceJson::parse(InstanceJson::install(json, Json::object(), wrapper, "Toolscreen")); };
+        auto root = InstanceJson::parse(R"({"wrapperCommand":"outside","other":{"enableCommands":false},"launcher":{"memory":4096,"wrapperCommand":"old","enableCommands":true}})");
+        auto updated = install(root);
+        require(InstanceJson::text(updated["launcher"], "wrapperCommand") == "old " + wrapper, "JSON command round trip");
+        require(updated["other"] == root["other"] && updated["wrapperCommand"] == "outside", "JSON scope");
         require(updated["launcher"]["memory"] == 4096 && updated["launcher"]["enableCommands"] == true, "JSON preserve settings");
-        require(InstanceJson::parse(InstanceJson::update(updated, command)) == updated, "reinstall idempotence");
-        for (const auto* text : {"{}", "{\"launcher\":{}}"})
-            require(InstanceJson::preLaunchCommand(InstanceJson::parse(InstanceJson::update(InstanceJson::parse(text), command))) == command, "missing launcher");
-        auto removed = InstanceJson::parse(InstanceJson::update(updated, ""));
-        require(InstanceJson::preLaunchCommand(removed).empty() && removed["other"] == root["other"], "uninstall preservation");
+        require(install(updated) == updated, "reinstall idempotence");
+        for (const auto* text : {"{}", "{\"launcher\":{}}"}) require(InstanceJson::usesWrapper(install(InstanceJson::parse(text)), Json::object()), "missing launcher");
+        require(InstanceJson::parse(InstanceJson::uninstall(updated, Json::object(), "Toolscreen")) == root, "uninstall preservation");
         for (const auto* text : {"[]", "null", "{", "{\"launcher\":null}", "{\"launcher\":[]}", "{\"launcher\":{},}", "{} junk"}) {
             bool rejected = false;
             try { InstanceJson::parse(text); } catch (const std::exception&) { rejected = true; }

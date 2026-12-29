@@ -17,7 +17,7 @@ final class InstallerWindows {
 
     /** Why an installation failed. */
     static final class Failure {
-        private enum Kind { FILE, LAUNCHER, MODRINTH, OTHER }
+        private enum Kind { FILE, LAUNCHER, MODRINTH, SANDBOX, WRAPPER_SCRIPT, SPACE_IN_PATH, DOLLAR_IN_PATH, OTHER }
 
         // CopyFile reports a full disk with the same exception as a file that is in use.
         private static final long FULL_DISK = 100L * 1024 * 1024;
@@ -43,6 +43,23 @@ final class InstallerWindows {
 
         static Failure modrinth(String reason) {
             return new Failure(Kind.MODRINTH, reason);
+        }
+
+        /** Modrinth App would run the instance in a sandbox. */
+        static Failure sandbox() {
+            return new Failure(Kind.SANDBOX, null);
+        }
+
+        static Failure wrapperScript() {
+            return new Failure(Kind.WRAPPER_SCRIPT, null);
+        }
+
+        static Failure spaceInPath(File folder) {
+            return new Failure(Kind.SPACE_IN_PATH, folder.getAbsolutePath());
+        }
+
+        static Failure dollarInPath(File folder) {
+            return new Failure(Kind.DOLLAR_IN_PATH, folder.getAbsolutePath());
         }
 
         static Failure other(String reason) {
@@ -124,6 +141,20 @@ final class InstallerWindows {
             case MODRINTH:
                 window.text(brand + " could not read this instance from Modrinth App.").detail(shorten(failure.value));
                 break;
+            case SANDBOX:
+                window.text("Modrinth App runs this instance in a sandbox, and " + brand
+                    + " can\u2019t load there. Turn off sandboxing for this instance, then try again.");
+                break;
+            case WRAPPER_SCRIPT:
+                window.text("The wrapper command in ATLauncher contains %\"command\"%, and " + brand
+                    + " can\u2019t be combined with it. Remove that command, then try again.");
+                break;
+            case SPACE_IN_PATH:
+                window.text("ATLauncher can\u2019t use the folder of " + brand + ", because its path has a space:").path(failure.value);
+                break;
+            case DOLLAR_IN_PATH:
+                window.text("The launcher can\u2019t use the folder of " + brand + ", because its path has a $:").path(failure.value);
+                break;
             default:
                 window.text(wentWrong(failure.value));
         }
@@ -134,34 +165,28 @@ final class InstallerWindows {
         return "Something went wrong: " + shorten(reason);
     }
 
-    /** The file is null if this build excludes only the folder. */
-    InstallerDialog defender(String folder, String file) {
+    InstallerDialog defender(String folder) {
         return window(Icon.SHIELD, "Allow " + brand + " in Windows Defender")
-            .text(brand + " uses DLL injection to load into Minecraft, but antivirus programs treat this as suspicious behaviour. "
+            .text(brand + " loads its own DLLs into Minecraft, but antivirus programs treat this as suspicious behaviour. "
                 + "To prevent Windows Defender from deleting your " + brand + " files, click \"Add exclusions\", "
                 + "then allow the administrator prompt that pops up.")
-            .rows(exclusions(folder, file))
+            .rows(new String[] { "Folder", folder })
             .link("Exit", Answer.CANCEL)
             .button(Kind.GO, "Add exclusions", Answer.OK)
             .button(Kind.PLAIN, "Skip", Answer.SKIP);
     }
 
-    InstallerDialog defenderManual(String folder, String file, Runnable openWindowsSecurity) {
+    InstallerDialog defenderManual(String folder, Runnable openWindowsSecurity) {
         return window(Icon.SHIELD, "Add the exclusions yourself")
             .text(brand + " could not add the exclusions. In Windows Security, go to Virus & threat protection > Manage settings > "
-                + "Add or remove exclusions, and add " + (file == null ? "this entry:" : "these two entries:"))
-            .rows(exclusions(folder, file))
+                + "Add or remove exclusions, and add this entry:")
+            .rows(new String[] { "Folder", folder })
             .small("On a work or school PC, only your administrator may be able to do this.")
             .link("Skip", Answer.SKIP)
             .link("Exit", Answer.CANCEL)
             .button(Kind.PLAIN, "Open Windows Security", openWindowsSecurity)
             .button(Kind.PLAIN, "Try again", Answer.RETRY)
             .button(Kind.GO, "I\u2019ve added them", Answer.OK);
-    }
-
-    private static String[][] exclusions(String folder, String file) {
-        String[] folderRow = { "Folder", folder };
-        return file == null ? new String[][] { folderRow } : new String[][] { folderRow, { "File", file } };
     }
 
     InstallerDialog defenderSkip() {

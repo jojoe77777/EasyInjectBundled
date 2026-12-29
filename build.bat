@@ -3,7 +3,7 @@ REM EasyInjectBundled Build Script
 REM 
 REM Usage:
 REM   1. Edit branding.properties to set your project name
-REM   2. Place your DLL files in the custom-dlls folder
+REM   2. Place your DLL files in the custom-dlls folder and toolscreen-wrapper.exe in the custom-wrapper folder
 REM   3. Run this script
 REM   4. Find your branded JAR in target/
 REM
@@ -38,6 +38,7 @@ echo   - liblogger_x64.dll (required)
 echo   - liblogger_arm64.dll (required)
 echo   - Toolscreen_x64.dll (required)
 echo   - Toolscreen_arm64.dll (required)
+echo   - toolscreen-wrapper.exe (required)
 for %%f in (custom-dlls\*.dll) do (
     echo   - %%~nxf
 )
@@ -48,6 +49,7 @@ for %%f in (
     "src\main\resources\dlls\liblogger_arm64.dll"
     "custom-dlls\Toolscreen_x64.dll"
     "custom-dlls\Toolscreen_arm64.dll"
+    "custom-wrapper\toolscreen-wrapper.exe"
 ) do (
     if not exist "%%~f" (
         echo ERROR: Missing universal packaging input: %%~f

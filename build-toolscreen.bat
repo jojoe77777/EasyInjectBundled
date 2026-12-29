@@ -12,7 +12,9 @@ set "X64_DLL_SRC=%X64_BUILD_DIR%\bin\Release\Toolscreen.dll"
 set "ARM64_DLL_SRC=%ARM64_BUILD_DIR%\bin\Release\Toolscreen.dll"
 set "X64_LOGGER_SRC=%X64_BUILD_DIR%\bin\Release\liblogger_x64.dll"
 set "ARM64_LOGGER_SRC=%ARM64_BUILD_DIR%\bin\Release\liblogger_arm64.dll"
+set "WRAPPER_SRC=%X64_BUILD_DIR%\bin\Release\toolscreen-wrapper.exe"
 set "DLL_DEST_DIR=%EASYINJECT_DIR%custom-dlls"
+set "WRAPPER_DEST_DIR=%EASYINJECT_DIR%custom-wrapper"
 set "LOGGER_DEST_DIR=%EASYINJECT_DIR%src\main\resources\dlls"
 
 set "BRAND_NAME=EasyInjectBundled"
@@ -53,8 +55,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-echo [2/6] Building x64 Toolscreen and liblogger...
-cmake --build "%X64_BUILD_DIR%" --config Release --parallel --target Toolscreen liblogger_windows
+echo [2/6] Building x64 Toolscreen, liblogger and wrapper...
+cmake --build "%X64_BUILD_DIR%" --config Release --parallel --target Toolscreen liblogger_windows toolscreen_wrapper
 if errorlevel 1 (
   echo ERROR: x64 payload build failed.
   exit /b 1
@@ -67,7 +69,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-for %%f in ("%X64_DLL_SRC%" "%ARM64_DLL_SRC%" "%X64_LOGGER_SRC%" "%ARM64_LOGGER_SRC%") do (
+for %%f in ("%X64_DLL_SRC%" "%ARM64_DLL_SRC%" "%X64_LOGGER_SRC%" "%ARM64_LOGGER_SRC%" "%WRAPPER_SRC%") do (
   if not exist "%%~f" (
     echo ERROR: Expected payload output not found: %%~f
     exit /b 1
@@ -77,6 +79,7 @@ for %%f in ("%X64_DLL_SRC%" "%ARM64_DLL_SRC%" "%X64_LOGGER_SRC%" "%ARM64_LOGGER_
 echo [4/6] Staging universal payloads...
 if not exist "%DLL_DEST_DIR%" mkdir "%DLL_DEST_DIR%" >nul 2>nul
 if not exist "%LOGGER_DEST_DIR%" mkdir "%LOGGER_DEST_DIR%" >nul 2>nul
+if not exist "%WRAPPER_DEST_DIR%" mkdir "%WRAPPER_DEST_DIR%" >nul 2>nul
 if exist "%DLL_DEST_DIR%\Toolscreen.dll" del /Q "%DLL_DEST_DIR%\Toolscreen.dll"
 copy /Y "%X64_DLL_SRC%" "%DLL_DEST_DIR%\Toolscreen_x64.dll" >nul
 if errorlevel 1 goto :stage_failed
@@ -85,6 +88,8 @@ if errorlevel 1 goto :stage_failed
 copy /Y "%X64_LOGGER_SRC%" "%LOGGER_DEST_DIR%\liblogger_x64.dll" >nul
 if errorlevel 1 goto :stage_failed
 copy /Y "%ARM64_LOGGER_SRC%" "%LOGGER_DEST_DIR%\liblogger_arm64.dll" >nul
+if errorlevel 1 goto :stage_failed
+copy /Y "%WRAPPER_SRC%" "%WRAPPER_DEST_DIR%\toolscreen-wrapper.exe" >nul
 if errorlevel 1 goto :stage_failed
 
 echo [5/6] Running EasyInject build.bat...

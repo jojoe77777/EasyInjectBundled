@@ -141,6 +141,7 @@ function Assert-UniversalJarPayloads([string]$archivePath) {
             'dlls/liblogger_arm64.dll',
             'dlls/Toolscreen_x64.dll',
             'dlls/Toolscreen_arm64.dll',
+            'wrapper/toolscreen-wrapper.exe',
             'org/sqlite/native/Windows/x86_64/sqlitejdbc.dll',
             'org/sqlite/native/Windows/aarch64/sqlitejdbc.dll')) {
         if ($entryNames -notcontains $resource) { throw "$archivePath is missing $resource" }
@@ -172,8 +173,8 @@ function Get-NativeEmbeddedResourceIndex([string]$executablePath) {
 
 function Assert-ConfiguredNativeSupportResources([string]$executablePath, [string]$variantName) {
     $resourceIndex = @(Get-NativeEmbeddedResourceIndex $executablePath)
-    foreach ($configuredResource in Get-ChildItem -LiteralPath (Join-Path $root 'custom-dlls') -File) {
-        if ($configuredResource.Extension -ine '.json') { continue }
+    foreach ($configuredResource in Get-ChildItem -LiteralPath (Join-Path $root 'custom-dlls'), (Join-Path $root 'custom-wrapper') -File) {
+        if ($configuredResource.Extension -ine '.json' -and $configuredResource.Name -ine 'toolscreen-wrapper.exe') { continue }
         $matches = @($resourceIndex | Where-Object { $_.Name -ieq $configuredResource.Name })
         if ($matches.Count -ne 1) {
             throw "$variantName EXE is missing configured support resource: $($configuredResource.Name)"
@@ -227,7 +228,7 @@ function Assert-ReducedExe([string]$reducedPath, [string]$compatibilityPath) {
         if ($ascii.Contains($forbidden) -or $unicode.Contains($forbidden)) { throw "Reduced EXE contains forbidden string: $forbidden" }
     }
     foreach ($required in @('Add-MpPreference', 'VirtualAllocEx', 'WriteProcessMemory', 'CreateRemoteThread', 'LoadLibraryW',
-            'liblogger_x64.dll', 'liblogger_arm64.dll', 'Toolscreen_x64.dll', 'Toolscreen_arm64.dll')) {
+            'liblogger_x64.dll', 'liblogger_arm64.dll', 'Toolscreen_x64.dll', 'Toolscreen_arm64.dll', 'toolscreen-wrapper.exe')) {
         if (-not ($ascii.Contains($required) -or $unicode.Contains($required))) { throw "Reduced EXE is missing required marker/resource: $required" }
     }
     Assert-ConfiguredNativeSupportResources $reducedPath 'Reduced'

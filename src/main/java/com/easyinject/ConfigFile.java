@@ -31,7 +31,7 @@ final class ConfigFile {
     }
 
     // Virus scanners and indexers open a new file for a moment, and Windows does not rename an open file.
-    private static void replaceFile(Path from, Path to) throws IOException {
+    static void replaceFile(Path from, Path to) throws IOException {
         for (int attempt = 0; ; attempt++) {
             try {
                 Files.move(from, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);

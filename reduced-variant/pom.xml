@@ -77,6 +77,11 @@
                 <includes><include>Toolscreen-macos.zip</include></includes>
             </resource>
             <resource>
+                <directory>${root.dir}/custom-wrapper</directory>
+                <targetPath>wrapper</targetPath>
+                <includes><include>toolscreen-wrapper.exe</include></includes>
+            </resource>
+            <resource>
                 <directory>${root.dir}/fonts</directory>
                 <targetPath>fonts</targetPath>
             </resource>
@@ -119,6 +124,9 @@
                                         <available file="${root.dir}/src/main/resources/dlls/liblogger_x64.dll" type="file" />
                                         <available file="${root.dir}/src/main/resources/dlls/liblogger_arm64.dll" type="file" />
                                     </and></not></condition>
+                                </fail>
+                                <fail message="Packaging requires custom-wrapper/toolscreen-wrapper.exe">
+                                    <condition><not><available file="${root.dir}/custom-wrapper/toolscreen-wrapper.exe" type="file" /></not></condition>
                                 </fail>
                             </target>
                         </configuration>

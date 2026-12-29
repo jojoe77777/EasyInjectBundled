@@ -91,11 +91,24 @@ class InstallerWindowsTest {
     }
 
     @Test
-    void theReducedBuildNamesOneExclusion() {
-        assertTrue(windows.defenderManual("C:\\dlls", "C:\\a.jar", () -> {}).plainText()
-            .contains("and add these two entries:\n\nFolder C:\\dlls\nFile C:\\a.jar\n\nOn a work"));
-        assertTrue(windows.defenderManual("C:\\dlls", null, () -> {}).plainText()
+    void onlyTheFolderIsExcluded() {
+        assertTrue(windows.defender("C:\\dlls").plainText().contains("Toolscreen loads its own DLLs into Minecraft, but"));
+        assertTrue(windows.defenderManual("C:\\dlls", () -> {}).plainText()
             .contains("and add this entry:\n\nFolder C:\\dlls\n\nOn a work"));
+    }
+
+    @Test
+    void anInstanceThatCannotUseAWrapperCommandIsExplained() {
+        String title = "Toolscreen could not be installed\n\n";
+        File folder = temp.toFile();
+        assertEquals(title + "Modrinth App runs this instance in a sandbox, and Toolscreen can\u2019t load there. Turn off sandboxing "
+            + "for this instance, then try again.", windows.failed(Failure.sandbox()).plainText());
+        assertEquals(title + "The wrapper command in ATLauncher contains %\"command\"%, and Toolscreen can\u2019t be combined with it. "
+            + "Remove that command, then try again.", windows.failed(Failure.wrapperScript()).plainText());
+        assertEquals(title + "ATLauncher can\u2019t use the folder of Toolscreen, because its path has a space:\n\n" + folder,
+            windows.failed(Failure.spaceInPath(folder)).plainText());
+        assertEquals(title + "The launcher can\u2019t use the folder of Toolscreen, because its path has a $:\n\n" + folder,
+            windows.failed(Failure.dollarInPath(folder)).plainText());
     }
 
     @Test
