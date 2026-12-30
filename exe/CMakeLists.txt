@@ -110,12 +110,26 @@ set(EMBED_DLL_INDEX_FILE "${CMAKE_CURRENT_BINARY_DIR}/embedded_dll_index.txt")
 set(EMBED_DLL_RESOURCE_LINES "")
 set(_embed_dll_index_content "")
 set(_embed_dll_counter 0)
+set(PACKED_DLL_FILES)
 
 foreach(_dll IN LISTS EMBED_DLL_FILES)
     math(EXPR _embed_dll_counter "${_embed_dll_counter} + 1")
     math(EXPR _res_id "1000 + ${_embed_dll_counter}")
     get_filename_component(_dll_name "${_dll}" NAME)
     file(TO_CMAKE_PATH "${_dll}" _dll_rc_path)
+    if(_dll_name MATCHES "[.][dD][lL][lL]$")
+        set(_dll_packed "${CMAKE_CURRENT_BINARY_DIR}/payload/${_dll_name}.lzms")
+        add_custom_command(
+            OUTPUT "${_dll_packed}"
+            COMMAND powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/compress-payload.ps1"
+                -Source "${_dll_rc_path}" -Destination "${_dll_packed}"
+            DEPENDS "${_dll_rc_path}" "${CMAKE_CURRENT_SOURCE_DIR}/compress-payload.ps1"
+            COMMENT "Compressing ${_dll_name}"
+            VERBATIM
+        )
+        list(APPEND PACKED_DLL_FILES "${_dll_packed}")
+        set(_dll_rc_path "${_dll_packed}")
+    endif()
 
     string(APPEND _embed_dll_index_content "${_res_id}|${_dll_name}\n")
     string(APPEND EMBED_DLL_RESOURCE_LINES "${_res_id} RCDATA \"${_dll_rc_path}\"\n")
@@ -133,12 +147,16 @@ configure_file(
     @ONLY
 )
 
+add_custom_target(easyinject_packed_dlls DEPENDS ${PACKED_DLL_FILES})
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/embedded_resources.rc" PROPERTIES OBJECT_DEPENDS "${PACKED_DLL_FILES}")
+
 function(configure_installer_target target output_name)
     add_executable(${target} WIN32
         src/main.cpp
         "${CMAKE_CURRENT_BINARY_DIR}/embedded_resources.rc"
     )
     set_target_properties(${target} PROPERTIES OUTPUT_NAME "${output_name}")
+    add_dependencies(${target} easyinject_packed_dlls)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX ${ARGN})
     if(MSVC)
         target_link_options(${target} PRIVATE /Brepro)

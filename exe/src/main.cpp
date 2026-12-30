@@ -11,7 +11,7 @@
  *   - Install Mode (double-click): detect instance.cfg / instance.json, install the wrapper command,
  *     Windows Defender exclusion
  *
- * DLLs, support files, and branding.properties are embedded directly in the EXE as Win32 resources.
+ * DLLs, support files, and branding.properties are embedded directly in the EXE as Win32 resources, the DLLs compressed.
  * At runtime, embedded payload resources are extracted to %USERPROFILE%/.config/<brand>/dlls.
  * Only extracted DLLs are passed to the injector.
  * The auto-updater downloads an .exe from GitHub releases.
@@ -55,6 +55,7 @@
 #include "../../common/instance_json.h"
 #include "../../common/config_file.h"
 #include "../../common/process_capture.h"
+#include "../../common/payload_compression.h"
 #include "../../common/payload_install.h"
 #include "../../common/watcher_process.h"
 #include "../../common/process_tree.h"
@@ -384,6 +385,7 @@ static bool loadEmbeddedResourceBytes(int resourceId, std::vector<uint8_t>& outD
     if (!ptr) return false;
 
     const uint8_t* begin = static_cast<const uint8_t*>(ptr);
+    if (PayloadCompression::isCompressed(begin, size)) return PayloadCompression::decompress(begin, size, outData);
     outData.assign(begin, begin + size);
     return true;
 }

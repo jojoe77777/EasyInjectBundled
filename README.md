@@ -8,7 +8,7 @@ EasyInjectBundled packages configured DLLs into complete Java and native Windows
 - CMake 3.20 or newer, Visual Studio 2022 with the C++ workload, and a Windows SDK for EXEs.
 - PowerShell for packaging inspection tests.
 
-Configure `brand.name`, `brand.version`, and update URLs in `branding.properties`. Universal installers require `liblogger_x64.dll` and `liblogger_arm64.dll` in `src/main/resources/dlls`, plus `Toolscreen_x64.dll` and `Toolscreen_arm64.dll` in `custom-dlls`. Other custom DLL and Vulkan support files also belong in `custom-dlls`. `custom-wrapper/toolscreen-wrapper.exe` is the x64 wrapper from the Toolscreen repository, which also starts ARM64 Java.
+Configure `brand.name`, `brand.version`, and update URLs in `branding.properties`. Universal installers require `liblogger_x64.dll` and `liblogger_arm64.dll` in `src/main/resources/dlls`, plus `Toolscreen_x64.dll` and `Toolscreen_arm64.dll` in `custom-dlls`. Other custom DLL and Vulkan support files also belong in `custom-dlls`. `custom-wrapper/toolscreen-wrapper.exe` is the x64 wrapper from the Toolscreen repository, which also starts ARM64 Java. The native installer contains the DLLs compressed (`exe/compress-payload.ps1`) and unpacks them with the Compression API of Windows 8 and later.
 
 Both architectures are packaged into each installer, and an installation writes both. For setups with the old pre-launch command, EasyInject extracts only the payload matching the JVM architecture, installs the selected Toolscreen payload as `Toolscreen.dll`, and uses its matching `liblogger_<arch>.dll`. Both Windows x86-64 and ARM64 SQLite JNI libraries remain in the JARs for the same reason.
 

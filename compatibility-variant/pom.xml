@@ -61,6 +61,11 @@
                                     <exclude>org/sqlite/native/FreeBSD/**</exclude><exclude>org/sqlite/native/Linux/**</exclude><exclude>org/sqlite/native/Mac/**</exclude>
                                     <exclude>org/sqlite/native/Windows/armv7/**</exclude>
                                 </excludes></filter>
+                                <filter><artifact>net.java.dev.jna:jna</artifact><excludes>
+                                    <exclude>com/sun/jna/aix-*/**</exclude><exclude>com/sun/jna/darwin-*/**</exclude>
+                                    <exclude>com/sun/jna/freebsd-*/**</exclude><exclude>com/sun/jna/linux-*/**</exclude><exclude>com/sun/jna/openbsd-*/**</exclude>
+                                    <exclude>com/sun/jna/sunos-*/**</exclude>
+                                </excludes></filter>
                             </filters>
                             <transformers><transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                 <mainClass>com.easyinject.Main</mainClass><manifestEntries><EasyInject-Build-Variant>compatibility</EasyInject-Build-Variant></manifestEntries>

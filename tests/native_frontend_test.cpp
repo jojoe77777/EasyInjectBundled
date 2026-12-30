@@ -394,6 +394,24 @@ static void testWatcherLetsTheInstanceBeMoved(const fs::path &root) {
     require(stopped && !fs::exists(instance), "the watcher ends after the instance was moved");
 }
 
+// The full installer has compressed DLLs, the lite one does not.
+static std::string packed(const std::string &dll) {
+#ifdef TEST_LITE_INSTALLER
+    return dll;
+#else
+    COMPRESSOR_HANDLE handle = nullptr;
+    SIZE_T size = 0;
+    std::string out(dll.size() + 65536, '\0');
+    const bool ok = CreateCompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &handle) && Compress(handle, dll.data(), dll.size(), out.data(), out.size(), &size);
+    if (handle)
+        CloseCompressor(handle);
+    require(ok, "compress a DLL");
+    const uint64_t fullSize = dll.size();
+    return std::string(PayloadCompression::MARKER, sizeof(PayloadCompression::MARKER)) + std::string(reinterpret_cast<const char *>(&fullSize), sizeof(fullSize)) +
+           out.substr(0, size);
+#endif
+}
+
 // Adds the resources that a packaged installer has. The program and the DLLs still work with the version at their end.
 static fs::path makeInstaller(const fs::path &path, const std::string &version, const std::string &updateUrl = "", bool hasX64 = true) {
     wchar_t system[MAX_PATH];
@@ -403,7 +421,7 @@ static fs::path makeInstaller(const fs::path &path, const std::string &version, 
         {BRANDING_RESOURCE_ID, "brand.name=Toolscreen\nbrand.version=" + version + "\nupdate.latestReleaseApiUrl=" + updateUrl + "\n"},
         {DLL_INDEX_RESOURCE_ID, "1001|liblogger_x64.dll\n1003|liblogger_arm64.dll\n1004|Toolscreen_arm64.dll\n"
                                 "1005|VK_LAYER_TOOLSCREEN_obs_redirect.json\n1006|toolscreen-wrapper.exe\n" + std::string(hasX64 ? "1002|Toolscreen_x64.dll\n" : "")},
-        {1001, logger}, {1002, toolscreen}, {1003, "ARM " + logger}, {1004, "ARM " + toolscreen}, {1005, "{}" + version},
+        {1001, packed(logger)}, {1002, packed(toolscreen)}, {1003, "ARM " + logger}, {1004, packed("ARM " + toolscreen)}, {1005, "{}" + version},
         {1006, contents(getExePath()) + version}};
     fs::create_directories(path.parent_path());
     fs::copy_file(getExePath(), path, fs::copy_options::overwrite_existing);
