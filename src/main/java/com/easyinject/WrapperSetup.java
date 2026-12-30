@@ -46,6 +46,11 @@ abstract class WrapperSetup {
 
     abstract Result install(File wrapperFolder);
 
+    /** Closes the launcher early if install closes it anyway. */
+    Result closeLauncher() {
+        return Result.SUCCESS;
+    }
+
     abstract Result uninstall();
 
     /**
@@ -161,6 +166,11 @@ abstract class WrapperSetup {
             } catch (IOException | RuntimeException e) {
                 return Failure.of(e, file);
             }
+        }
+
+        @Override
+        Result closeLauncher() {
+            return closeLaunchers.get();
         }
 
         @Override

@@ -505,7 +505,9 @@ struct ProcessInfo {
     std::wstring exeName;
 };
 
-static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std::wstring>& names) {
+// listed becomes false if Windows did not give us the list of processes.
+static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std::wstring>& names, bool* listed = nullptr) {
+    if (listed) *listed = false;
     std::vector<ProcessInfo> matches;
     std::set<std::wstring> wanted;
     for (auto& n : names) wanted.insert(toLowerW(n));
@@ -516,6 +518,7 @@ static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std:
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
+        if (listed) *listed = true;
         do {
             if (wanted.count(toLowerW(pe.szExeFile)))
                 matches.push_back({pe.th32ProcessID, pe.szExeFile});

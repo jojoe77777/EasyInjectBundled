@@ -9,6 +9,7 @@
 #undef wmain
 #undef wWinMain
 #include <winsock2.h>
+#include <aclapi.h>
 
 static void require(bool value, const char *message) {
     if (!value)
@@ -659,6 +660,83 @@ static void testInstall(HDESK desktop, const std::wstring &desktopName, const fs
     requireWrapperFolder(wrapper, "2.0", two);
 }
 
+#if !defined(TEST_LITE_INSTALLER)
+// Once Defender got an exclusion, the stand-in for the launcher cannot be closed anymore.
+static void testExclusionWithOpenLauncher(HDESK desktop, const std::wstring &desktopName, const fs::path &root) {
+    if (Defender::isExclusionPresent(getPreferredPersistentDllDir().wstring())) {
+        std::cout << "SKIPPED: the exclusion with an open launcher, because Defender already excludes the folder of this test\n";
+        return;
+    }
+    const auto installer = makeInstaller(root / L"exclusion.exe", "4.0");
+    const auto folder = root / L"open launcher", cfg = folder / L"instance.cfg", elevated = folder / L"elevated.txt", marker = folder / L"restarted.txt";
+    const auto exe = folder / (L"easyinject-open-launcher-" + std::to_wstring(GetCurrentProcessId()) + L".exe");
+    const std::string fresh = "[General]\r\nConfigVersion=1.2\r\n";
+    fs::create_directories(folder);
+    fs::copy_file(getExePath(), exe);
+    const Variable launcherName(L"EASYINJECT_TEST_LAUNCHER", exe.filename().wstring()), elevatedFile(L"EASYINJECT_TEST_ELEVATED", elevated.wstring());
+    const auto install = [&](const std::vector<std::wstring> &buttons) {
+        ConfigFile::write(cfg, fresh);
+        fs::remove(marker);
+        Program launcher(exe, L"--open-launcher-test \"" + elevated.wstring() + L"\" --dir \"" + folder.wstring() + L"\"", folder);
+        Sleep(500);
+        fs::copy_file(installer, folder / L"installer.exe", fs::copy_options::overwrite_existing);
+        Program program(folder / L"installer.exe", L"--install-test", folder, desktopName); // Its end would also end the launcher that it opens.
+        DWORD exitCode = 0;
+        withClicks(desktop, buttons, [&] { exitCode = program.wait(); });
+        const bool closed = WaitForSingleObject(launcher.process, 0) == WAIT_OBJECT_0;
+        for (int i = 0; i < 80 && contents(marker).empty(); ++i) Sleep(25);
+        fs::remove(elevated);
+        return std::tuple(exitCode, closed, contents(marker));
+    };
+    require(install({L"Add exclusions", L"Done"}) == std::tuple(0u, true, std::string("started\n")), "the launcher is closed before the exclusion, and opened again");
+    require(contents(cfg).find("toolscreen-wrapper.exe") != std::string::npos, "the wrapper command is there after the exclusion");
+    require(install({L"Skip", L"Continue", L"Done"}) == std::tuple(0u, true, std::string("started\n")), "the launcher is closed without the exclusion too");
+    {
+        const Variable blocked(L"EASYINJECT_TEST_BLOCKED", L"1");
+        require(install({L"Add exclusions", L"Exit"}) == std::tuple(1u, true, std::string("started\n")) && contents(cfg) == fresh,
+                "a cancelled installation opens the launcher again");
+    }
+    for (const auto &buttons : {std::vector<std::wstring>{L"Skip", L"Continue", L"Close"}, {L"Add exclusions", L"Close"}}) {
+        ConfigFile::write(elevated, "before the installation");
+        const auto [exitCode, closed, restarted] = install(buttons);
+        require(exitCode == 1 && !closed && contents(cfg) == fresh && windowTexts.back().find(L"did not close") != std::wstring::npos,
+                "a launcher that stays open is no success, and stops before the exclusion");
+    }
+    require(contents(folder / LOG_FILE_NAME).find("(Windows error 5)") != std::string::npos, "the log says why");
+}
+#endif
+
+// Nothing is reported as installed while a launcher could write its own settings back.
+static void testUnknownLaunchers(const fs::path &root) {
+    static int calls;
+    const auto cfg = root / L"unknown" / L"instance.cfg";
+    fs::create_directories(cfg.parent_path());
+    const auto original = InstanceConfig::findProcesses;
+    const auto uninstall = [&] {
+        calls = 0;
+        ConfigFile::write(cfg, "[General]\r\nWrapperCommand=C:/toolscreen-wrapper.exe\r\nOverrideCommands=true\r\n");
+        return InstanceConfig::changeCfgWithLaunchersClosed(cfg, {});
+    };
+    const auto names = InstanceConfig::launcherImageNames;
+    InstanceConfig::launcherImageNames = {L"no launcher.exe"}; // Closes nothing on the PC that runs this test.
+    const bool worked = uninstall().success;
+    InstanceConfig::findProcesses = [](const std::vector<std::wstring> &, bool *listed) {
+        if (listed) *listed = false;
+        return std::vector<ProcessUtils::ProcessInfo>{};
+    };
+    const bool withoutList = uninstall().success;
+    const bool changed = contents(cfg) == "[General]\r\n";
+    InstanceConfig::findProcesses = [](const std::vector<std::wstring> &, bool *listed) {
+        if (listed) *listed = true;
+        return ++calls < 3 ? std::vector<ProcessUtils::ProcessInfo>{} : std::vector<ProcessUtils::ProcessInfo>{{1, L"prismlauncher.exe"}};
+    };
+    const auto opened = uninstall();
+    InstanceConfig::findProcesses = original;
+    InstanceConfig::launcherImageNames = names;
+    require(worked && !withoutList && !changed, "nothing is changed without a list of the open programs");
+    require(!opened.success && opened.failure.detail == L"Prism Launcher", "a launcher that was opened during the change");
+}
+
 // What the installation and the uninstallation leave in the files of MultiMC and ATLauncher.
 static void testSettingsFiles(const fs::path &root) {
     // An instance that was exported from Prism Launcher and imported into MultiMC.
@@ -895,12 +973,33 @@ static void testInstallReplacesWaitingWatcher(const fs::path &root, const std::w
     require(polled && stopped && replaced, "the installer replaces the EXE of a waiting watcher");
 }
 
+static void dropDebugPrivilege() {
+    HANDLE token = nullptr;
+    TOKEN_PRIVILEGES privileges{1, {}};
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token) && LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &privileges.Privileges[0].Luid))
+        AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr, nullptr);
+    if (token) CloseHandle(token);
+}
+
 int main() {
+    dropDebugPrivilege();
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     // The started installers do not close the launchers of the PC that runs this test.
     if (argc > 1)
         InstanceConfig::launcherImageNames = InstanceConfig::atLauncherImageNames = {L"no launcher.exe"};
+    // Not _wgetenv, which would remember the variables from before the test sets its own.
+    if (wchar_t launcher[MAX_PATH]; GetEnvironmentVariableW(L"EASYINJECT_TEST_LAUNCHER", launcher, MAX_PATH))
+        InstanceConfig::launcherImageNames = {launcher};
+    for (int i = 1; i + 1 < argc; ++i)
+        if (_wcsicmp(argv[i], L"--open-launcher-test") == 0) {
+            for (int n = 0; n < 6000 && !fs::exists(argv[i + 1]); ++n) Sleep(5);
+            ACL nobody; // Does not stop a program with the debug privilege, which main gives up.
+            InitializeAcl(&nobody, sizeof(nobody), ACL_REVISION);
+            SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, &nobody, nullptr);
+            Sleep(30000);
+            return 0;
+        }
     if (hasArg(argc, argv, L"--prelaunch-txt-test")) {
         bool result = runPrelaunchTxt(LauncherSupport::prelaunchFile(getExeDir()));
         LocalFree(argv);
@@ -932,7 +1031,7 @@ int main() {
     HDESK desktop = CreateDesktopW(desktopName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
     HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::thread watchdog([&] {
-        if (WaitForSingleObject(finished, 120000) == WAIT_TIMEOUT)
+        if (WaitForSingleObject(finished, 200000) == WAIT_TIMEOUT)
             TerminateProcess(GetCurrentProcess(), 2);
     });
     int exitCode = 0;
@@ -1009,6 +1108,7 @@ int main() {
         testGameFolderMatching(root);
         testUninstallClosesLauncher(desktop, root);
         testUninstallProblems(desktop, root);
+        testUnknownLaunchers(root);
 #if !defined(TEST_LITE_INSTALLER)
         testDefenderWindows(desktop);
         testPowerShellPaths();
@@ -1018,6 +1118,9 @@ int main() {
 #endif
         testInstallerFolders(desktop, desktopName, root);
         testInstall(desktop, desktopName, root);
+#if !defined(TEST_LITE_INSTALLER)
+        testExclusionWithOpenLauncher(desktop, desktopName, root);
+#endif
         testSettingsFiles(root);
         testBeforeLaunch(desktop, desktopName, root);
         testReplaceRunningExe(root);

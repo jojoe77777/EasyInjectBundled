@@ -309,6 +309,38 @@ class MainTest {
         }
     }
 
+    @Test @EnabledOnOs(OS.WINDOWS)
+    void closesOpenLaunchers() throws Exception {
+        String[] names = Main.launcherImageNames;
+        Path exe = Files.copy(Paths.get(System.getenv("SystemRoot"), "System32", "PING.EXE"), temp.resolve("easyinject-launcher-" + ProcessUtils.getCurrentProcessId() + ".exe"));
+        Process launcher = new ProcessBuilder(exe.toString(), "-n", "60", "127.0.0.1").start();
+        Main.launcherImageNames = new String[] {exe.getFileName().toString()};
+        try {
+            childOfThisTest(exe.getFileName().toString());
+            assertTrue(Main.closeLaunchersBeforeChange().success);
+            assertTrue(launcher.waitFor(1, java.util.concurrent.TimeUnit.SECONDS));
+            assertTrue(Main.closeLaunchersBeforeChange().success, "nothing is open anymore");
+        } finally {
+            Main.launcherImageNames = names;
+            launcher.destroyForcibly().waitFor();
+        }
+    }
+
+    @Test
+    void onlyLaunchersWithAnInstanceCfgAreClosedEarly() throws Exception {
+        int[] closed = {0};
+        java.util.function.Supplier<WrapperSetup.Result> close = () -> { closed[0]++; return WrapperSetup.Result.SUCCESS; };
+        Path json = Files.createDirectories(temp.resolve("json")), cfg = Files.createDirectories(temp.resolve("cfg"));
+        Files.write(json.resolve("instance.json"), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(cfg.resolve("instance.cfg"), "[General]".getBytes(StandardCharsets.UTF_8));
+        WrapperSetup.find(json.toFile(), "Toolscreen", close, installing -> { throw new AssertionError("no question yet"); }).closeLauncher();
+        assertEquals(0, closed[0]);
+        WrapperSetup.find(cfg.toFile(), "Toolscreen", close, installing -> true).closeLauncher();
+        assertEquals(1, closed[0]);
+        WrapperSetup.Result open = WrapperSetup.Result.failed(InstallerWindows.Failure.launcherStillOpen("Prism Launcher"));
+        assertEquals(open, WrapperSetup.find(cfg.toFile(), "Toolscreen", () -> open, installing -> true).closeLauncher());
+    }
+
     private static int childOfThisTest(String exeName) {
         for (ProcessUtils.ProcessEntry process : ProcessUtils.snapshotProcesses()) {
             if (process.exeName.equalsIgnoreCase(exeName) && process.parentProcessId == ProcessUtils.getCurrentProcessId()) return process.processId;

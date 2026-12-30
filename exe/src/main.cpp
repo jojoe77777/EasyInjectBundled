@@ -497,9 +497,17 @@ static ExecResult execCommandCapture(const std::wstring& cmdLine) {
 }
 
 static ExecResult execElevatedAndWait(const std::wstring& file, const std::wstring& params, DWORD timeoutMs) {
+#if defined(EASYINJECT_TESTS)
+    // The tests show no administrator prompt. This file tells the stand-in for a launcher that the prompt was allowed.
+    if (const wchar_t* marker = _wgetenv(L"EASYINJECT_TEST_ELEVATED")) {
+        std::ofstream(fs::path(marker)) << "elevated";
+        Sleep(500);
+        return {_wgetenv(L"EASYINJECT_TEST_BLOCKED") ? 1 : 0, ""};
+    }
+#endif
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI; // The installer has its own window for errors.
     sei.lpVerb = L"runas";
     sei.lpFile = file.c_str();
     sei.lpParameters = params.c_str();
@@ -509,7 +517,7 @@ static ExecResult execElevatedAndWait(const std::wstring& file, const std::wstri
         DWORD err = GetLastError();
         ExecResult r;
         r.exitCode = 1;
-        r.output = (err == ERROR_CANCELLED) ? "UAC prompt was cancelled" : "ShellExecuteEx failed";
+        r.output = (err == ERROR_CANCELLED) ? "UAC prompt was cancelled" : "ShellExecuteEx failed (Windows error " + std::to_string(err) + ")";
         return r;
     }
 
@@ -602,7 +610,9 @@ struct ProcessInfo {
     std::wstring exeName;
 };
 
-static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std::wstring>& names) {
+// listed becomes false if Windows did not give us the list of processes.
+static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std::wstring>& names, bool* listed = nullptr) {
+    if (listed) *listed = false;
     std::vector<ProcessInfo> matches;
     std::set<std::wstring> wanted;
     for (auto& n : names) wanted.insert(toLowerW(n));
@@ -613,6 +623,7 @@ static std::vector<ProcessInfo> findProcessesByImageNames(const std::vector<std:
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
+        if (listed) *listed = true;
         do {
             if (wanted.count(toLowerW(pe.szExeFile)))
                 matches.push_back({pe.th32ProcessID, pe.szExeFile});
@@ -2172,14 +2183,25 @@ static int runInstallMode() {
     }
     if (!checkCommand(instanceDir, wrapperDir)) return 1;
 
+    // However this ends, a launcher that was closed is opened again.
+    struct Restart { ~Restart() { InstanceConfig::restartLaunchers(); } } restart;
+
     // Check Defender exclusion
     const auto isPresent = [&] { return Defender::isExclusionPresent(persistentDllDir.wstring()); };
+    std::optional<InstallerTexts::Failure> openLauncher;
     const auto addAndLog = [&] {
+        // Defender can keep us from closing a launcher after this, so it has to happen before.
+        if (usesInstanceCfg(instanceDir)) openLauncher = InstanceConfig::closeLaunchers();
+        if (openLauncher) return true;
         const auto result = Defender::ensureExclusionWithSingleUac(persistentDllDir);
-        if (!result.success) logMsg("[Defender] " + result.details);
+        if (!result.success) InstanceConfig::logProblem("The Windows Defender exclusion could not be added: " + result.details);
         return result.success;
     };
     if (!isPresent() && !allowInDefender(brand(), persistentDllDir, addAndLog, isPresent)) return 1;
+    if (openLauncher) {
+        InstallerWindow::show(InstallerTexts::installFailed(brand(), *openLauncher));
+        return 1;
+    }
 
     try {
         installWrapperFiles(wrapperDir);

@@ -5,6 +5,7 @@ import com.easyinject.InstallerWindows.Failure;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.sun.jna.Native;
 import com.sun.jna.platform.win32.Kernel32;
 import com.sun.jna.platform.win32.Shell32;
 import com.sun.jna.platform.win32.Shell32Util;
@@ -126,6 +127,7 @@ public class Main {
     
     private static PrintWriter logWriter = null;
     private static SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS");
+    static String[] launcherImageNames = {"prismlauncher.exe", "multimc.exe"}; // The tests change them.
     private static final List<List<String>> savedLauncherCommandsForRestart = new ArrayList<List<String>>();
 
     static {
@@ -316,7 +318,7 @@ public class Main {
 
         if (setup != null || replaceOldJar) {
             // Prepare persistent DLL directory + Defender exclusion (may trigger UAC)
-            prepareDllFolderAndDefenderExclusionForInstall();
+            prepareDllFolderAndDefenderExclusionForInstall(setup);
         }
 
         if (setup == null) {
@@ -494,7 +496,7 @@ public class Main {
      * On double-click install: ensure the persistent DLL folder exists, and ask to exclude it from Windows Defender.
      * The launcher integration can still be installed without the exclusion.
      */
-    private static void prepareDllFolderAndDefenderExclusionForInstall() {
+    private static void prepareDllFolderAndDefenderExclusionForInstall(WrapperSetup setup) {
         File dllDir = getPreferredPersistentDllDir();
         if (!dllDir.isDirectory() && !dllDir.mkdirs()) {
             showFailedWindow(Failure.other("The folder " + dllDir.getAbsolutePath() + " could not be created."));
@@ -511,16 +513,24 @@ public class Main {
         Answer answer = showDefenderWindow(windows.defender(folder));
         while (answer != Answer.SKIP) {
             if (answer == Answer.CANCEL) {
+                restartSavedLaunchersAfterConfirmation();
                 System.exit(1);
                 return;
             }
 
+            // Defender can keep us from closing a launcher after this, so it has to happen before.
+            WrapperSetup.Result closed = setup != null ? setup.closeLauncher() : WrapperSetup.Result.SUCCESS;
+            if (!closed.success) {
+                showFailedWindow(closed.failure);
+                System.exit(1);
+                return;
+            }
             // This shows one administrator prompt.
             String error = addDefenderExclusion(dllDir);
             if (error == null || isDefenderExclusionPresent(folder)) {
                 return;
             }
-            log("[" + PROJECT_NAME + "] The Windows Defender exclusion could not be added: " + error);
+            launcherLog("[" + PROJECT_NAME + "] The Windows Defender exclusion could not be added: " + error);
 
             answer = showDefenderWindow(windows.defenderManual(folder, Main::openWindowsSecurityExclusionsUi));
             if (answer == Answer.OK || answer == Answer.NO_WINDOW) {
@@ -1539,7 +1549,8 @@ public class Main {
         try {
             ShellAPI.SHELLEXECUTEINFO sei = new ShellAPI.SHELLEXECUTEINFO();
             // SEE_MASK_NOCLOSEPROCESS (0x00000040) - request process handle so we can wait
-            sei.fMask = 0x00000040;
+            // SEE_MASK_FLAG_NO_UI (0x00000400) - the installer has its own window for errors
+            sei.fMask = 0x00000440;
             sei.lpVerb = "runas";
             sei.lpFile = file;
             sei.lpParameters = parameters;
@@ -1653,7 +1664,7 @@ public class Main {
 //|    private static ReducedExecResult execReducedElevatedAndWait(String file, String parameters, int timeoutMs) {
 //|        try {
 //|            ShellAPI.SHELLEXECUTEINFO info = new ShellAPI.SHELLEXECUTEINFO();
-//|            info.fMask = 0x00000040;
+//|            info.fMask = 0x00000440; // SEE_MASK_NOCLOSEPROCESS and SEE_MASK_FLAG_NO_UI
 //|            info.lpVerb = "runas";
 //|            info.lpFile = file;
 //|            info.lpParameters = parameters;
@@ -1685,8 +1696,8 @@ public class Main {
     /**
      * Ensure launcher processes are fully closed before changing the settings of an instance.
      */
-    private static WrapperSetup.Result closeLaunchersBeforeChange() {
-        String[] imageNames = new String[] {"prismlauncher.exe", "multimc.exe"};
+    static WrapperSetup.Result closeLaunchersBeforeChange() {
+        String[] imageNames = launcherImageNames;
         final long timeoutMs = 10000L;
 
         try {
@@ -1696,6 +1707,7 @@ public class Main {
                 killProcessesByImageName(imageName);
             }
 
+            int lastError = 0;
             long deadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 List<String> stillRunning = new ArrayList<String>();
@@ -1711,7 +1723,7 @@ public class Main {
 
                 Thread.sleep(200);
                 for (String imageName : stillRunning) {
-                    killProcessesByImageName(imageName);
+                    lastError = killProcessesByImageName(imageName);
                 }
             }
 
@@ -1723,6 +1735,7 @@ public class Main {
             }
 
             if (!stillRunning.isEmpty()) {
+                launcherLog("[" + PROJECT_NAME + "] Could not close " + stillRunning + " (Windows error " + lastError + ")");
                 return WrapperSetup.Result.failed(Failure.launcherStillOpen(launcherNames(stillRunning)));
             }
 
@@ -1745,10 +1758,7 @@ public class Main {
      */
     private static void saveRunningLaunchersForRestart() {
         try {
-            List<ProcessUtils.ProcessInfo> launchers = ProcessUtils.findProcessesByImageNames(
-                "prismlauncher.exe",
-                "multimc.exe"
-            );
+            List<ProcessUtils.ProcessInfo> launchers = ProcessUtils.findProcessesByImageNames(launcherImageNames);
 
             for (ProcessUtils.ProcessInfo proc : launchers) {
                 String path = ProcessUtils.getProcessExecutablePath(proc.processId);
@@ -1828,35 +1838,25 @@ public class Main {
     }
 
     /**
-     * Kill all processes that match an image name (case-insensitive).
+     * Kill all processes that match an image name (case-insensitive), but not the games that they started.
+     * Returns the last Windows error, or 0.
      */
-    private static void killProcessesByImageName(String imageName) {
-        if (imageName == null || imageName.trim().isEmpty()) {
-            return;
+    private static int killProcessesByImageName(String imageName) {
+        int lastError = 0;
+        for (ProcessUtils.ProcessInfo process : ProcessUtils.findProcessesByImageNames(imageName)) {
+            WinNT.HANDLE handle = WindowsNative.Kernel32Ex.INSTANCE.OpenProcess(WindowsNative.PROCESS_TERMINATE, false, process.processId);
+            int error = Native.getLastError();
+            boolean closed = false;
+            if (handle != null) {
+                closed = WindowsNative.Kernel32Ex.INSTANCE.TerminateProcess(handle, 1);
+                error = Native.getLastError();
+                WindowsNative.Kernel32Ex.INSTANCE.CloseHandle(handle);
+            }
+            if (!closed) {
+                lastError = error;
+            }
         }
-
-        // <compatibility-policy>
-        try {
-            // Do NOT use /T here: Prism/MultiMC child process trees can include running Minecraft java/javaw.
-            // We only want to close the launcher executable itself.
-            ProcessCapture.run(new String[]{"taskkill.exe", "/F", "/IM", imageName}, 10000);
-        } catch (Exception e) {
-            // Best-effort; presence check below determines whether this is acceptable.
-        }
-        // </compatibility-policy>
-        // <reduced-policy>
-//|        for (ProcessUtils.ProcessInfo process : ProcessUtils.findProcessesByImageNames(imageName)) {
-//|            WinNT.HANDLE handle = WindowsNative.Kernel32Ex.INSTANCE.OpenProcess(
-//|                WindowsNative.PROCESS_TERMINATE, false, process.processId);
-//|            if (handle != null) {
-//|                try {
-//|                    WindowsNative.Kernel32Ex.INSTANCE.TerminateProcess(handle, 1);
-//|                } finally {
-//|                    WindowsNative.Kernel32Ex.INSTANCE.CloseHandle(handle);
-//|                }
-//|            }
-//|        }
-        // </reduced-policy>
+        return lastError;
     }
 
     /**

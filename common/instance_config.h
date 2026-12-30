@@ -6,6 +6,9 @@
 #include "instance_json.h"
 #include "launcher_support.h"
 #include "wrapper_install.h"
+#include <optional>
+
+static fs::path resolveInstanceRootDir();
 
 // Changes the commands in instance.cfg of Prism Launcher and MultiMC and in instance.json of ATLauncher.
 namespace InstanceConfig {
@@ -159,30 +162,46 @@ static std::wstring launcherName(const std::wstring& imageName) {
     return fs::path(imageName).stem().wstring();
 }
 
-// Returns the name of a launcher that did not close, or nothing.
-static std::wstring killLaunchers() {
-    auto launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
-    for (const auto& launcher : launchers) {
+// The installer has no console, and its windows do not show Windows errors.
+static void logProblem(const std::string& problem) {
+    initLogging(resolveInstanceRootDir() / LOG_FILE_NAME, true);
+    logMsg("[" + g_projectName + "] " + problem);
+    closeLogging();
+}
+
+static auto findProcesses = &ProcessUtils::findProcessesByImageNames; // The tests replace it.
+
+// Why the settings cannot be changed now, or nothing if no launcher is open.
+static std::optional<InstallerTexts::Failure> findOpenLauncher() {
+    bool listed = false;
+    const auto launchers = findProcesses(launcherImageNames, &listed);
+    if (!launchers.empty()) return InstallerTexts::Failure{InstallerTexts::Failure::Reason::Launcher, launcherName(launchers[0].exeName)};
+    if (!listed) return InstallerTexts::other("Windows did not tell which programs are open.");
+    return {};
+}
+
+// Returns why a launcher is still open, or nothing.
+static std::optional<InstallerTexts::Failure> closeLaunchers() {
+    saveLaunchers();
+    for (const auto& launcher : findProcesses(launcherImageNames, nullptr)) {
         HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, launcher.processId);
-        if (!process) {
-            if (GetLastError() == ERROR_INVALID_PARAMETER) continue; // Already exited.
-            return launcherName(launcher.exeName);
-        }
-        bool exited = WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
-        if (!exited && TerminateProcess(process, 1)) exited = WaitForSingleObject(process, 10000) == WAIT_OBJECT_0;
-        CloseHandle(process);
-        if (!exited) return launcherName(launcher.exeName);
+        if (!process && GetLastError() == ERROR_INVALID_PARAMETER) continue; // It already exited.
+        const DWORD error = process && TerminateProcess(process, 1) ? WAIT_TIMEOUT : GetLastError();
+        const bool closed = process && WaitForSingleObject(process, error == WAIT_TIMEOUT ? 10000 : 0) == WAIT_OBJECT_0;
+        if (process) CloseHandle(process);
+        if (!closed) logProblem("Could not close " + toUtf8(launcher.exeName) + " (Windows error " + std::to_string(error) + ")");
     }
-    launchers = ProcessUtils::findProcessesByImageNames(launcherImageNames);
-    return launchers.empty() ? L"" : launcherName(launchers[0].exeName);
+    return findOpenLauncher();
 }
 
 // A running launcher would write its own copy of the settings back.
 static InstallResult changeCfgWithLaunchersClosed(const fs::path& cfgFile, const fs::path& wrapperDir) {
-    saveLaunchers();
-    const auto running = killLaunchers();
-    if (!running.empty()) return {false, {InstallerTexts::Failure::Reason::Launcher, running}};
-    return changeCfg(cfgFile, wrapperDir);
+    if (const auto problem = closeLaunchers()) return {false, *problem};
+    const auto result = changeCfg(cfgFile, wrapperDir);
+    // One that was opened in the meantime can have the old settings.
+    if (result.success)
+        if (const auto problem = findOpenLauncher()) return {false, *problem};
+    return result;
 }
 
 static void restartLaunchers() {

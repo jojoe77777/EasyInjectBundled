@@ -76,6 +76,10 @@ static bool checkCommand(const fs::path &instanceDir, const fs::path &wrapperDir
         return false;
     }
 }
+// Whether this is an instance of Prism Launcher or MultiMC, for one that passed checkCommand.
+[[maybe_unused]] static bool usesInstanceCfg(const fs::path &instanceDir) {
+    return fs::exists(instanceDir / L"instance.cfg") && !Modrinth::detect(instanceDir, modrinthDatabases());
+}
 // Sets the wrapper command of the instance and removes the pre-launch command of older versions. Returns the exit code.
 static int installCommand(const fs::path &instanceDir, const fs::path &wrapperDir) {
     const fs::path cfgFile = instanceDir / L"instance.cfg", jsonFile = instanceDir / L"instance.json";
