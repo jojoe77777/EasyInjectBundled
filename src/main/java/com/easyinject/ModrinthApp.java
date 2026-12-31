@@ -18,12 +18,14 @@ import java.util.Map;
 
 /** An instance of Modrinth App, which keeps its settings in a database. Keep in step with common/modrinth.h. */
 final class ModrinthApp extends WrapperSetup {
+    private final File instanceDir;
     private final String profilePath;
     private final File dbFile;
     private final String brand;
 
-    private ModrinthApp(String profilePath, File dbFile, String brand) {
-        this.profilePath = profilePath;
+    private ModrinthApp(File instanceDir, File dbFile, String brand) {
+        this.instanceDir = instanceDir;
+        this.profilePath = instanceDir.getName();
         this.dbFile = dbFile;
         this.brand = brand;
     }
@@ -49,7 +51,7 @@ final class ModrinthApp extends WrapperSetup {
         for (File dbFile : findDatabaseCandidates(profilesDir)) {
             try {
                 if (databaseContainsProfile(dbFile, profilePath)) {
-                    return new Detection(new ModrinthApp(profilePath, dbFile, brand), null);
+                    return new Detection(new ModrinthApp(dir, dbFile, brand), null);
                 }
             } catch (Throwable t) {
                 // UnsatisfiedLinkError from the SQLite natives is an Error, not an Exception.
@@ -224,7 +226,7 @@ final class ModrinthApp extends WrapperSetup {
     }
 
     private interface SqlAction {
-        Failure run(Connection conn) throws SQLException;
+        Failure run(Connection conn) throws Exception;
     }
 
     private Failure withDatabase(boolean writable, SqlAction action) {
@@ -265,7 +267,9 @@ final class ModrinthApp extends WrapperSetup {
 
     @Override
     Result uninstall() {
-        return change(null);
+        Result result = change(null);
+        if (result.success) ReplacedCommand.remove(instanceDir);
+        return result;
     }
 
     /**
@@ -280,11 +284,15 @@ final class ModrinthApp extends WrapperSetup {
                 String general = hasColumn(conn, "settings", "hook_wrapper")
                     ? readText(conn, "SELECT hook_wrapper FROM settings LIMIT 1") : null;
                 general = general == null ? "" : WrapperCommand.without(general, true);
+                boolean hasOurs = hooks.wrapper != null && WrapperCommand.contains(hooks.wrapper, true);
+                String own = hooks.wrapper == null ? null : WrapperCommand.without(hooks.wrapper, true);
+                boolean isOurs = hasOurs && own.isEmpty();
                 if (path != null) {
-                    hooks.wrapper = WrapperCommand.with(hooks.wrapper != null ? hooks.wrapper : general, path, true);
-                } else if (hooks.wrapper != null && WrapperCommand.contains(hooks.wrapper, true)) {
-                    String own = WrapperCommand.without(hooks.wrapper, true);
-                    hooks.wrapper = own.equals(general) ? null : own;
+                    new ReplacedCommand(own, isOurs).save(instanceDir);
+                    hooks.wrapper = WrapperCommand.forPath(path);
+                } else if (hasOurs) {
+                    if (isOurs) own = ReplacedCommand.read(instanceDir);
+                    hooks.wrapper = own != null && !own.isEmpty() && own.equals(general) ? null : own;
                 }
                 if (hooks.preLaunch != null && WrapperCommand.isOldPreLaunch(hooks.preLaunch, brand, true)) hooks.preLaunch = null;
                 hooks.write(conn, profilePath);

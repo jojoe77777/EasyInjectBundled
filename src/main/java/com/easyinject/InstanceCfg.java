@@ -218,6 +218,15 @@ final class InstanceCfg {
         return found[0] ? kept : lines;
     }
 
+    /** What an installation is about to replace. */
+    static ReplacedCommand currentWrapper(List<String> lines) {
+        String command = value(lines, "WrapperCommand");
+        if (command == null || !overridesCommands(lines)) return new ReplacedCommand(null, false);
+        String own = WrapperCommand.without(command, false);
+        boolean isOurs = own.isEmpty() && WrapperCommand.contains(command, false);
+        return new ReplacedCommand(isOurs ? null : own, isOurs);
+    }
+
     /**
      * The launcher takes a command from its own settings while the instance does not override the commands, or has no line for
      * that one. launcher has the lines of prismlauncher.cfg or multimc.cfg.
@@ -233,8 +242,7 @@ final class InstanceCfg {
                 if (isOldPreLaunch(command, brand)) command = general;
                 if (isOldPreLaunch(command, brand)) command = "";
             } else if (name.equals("WrapperCommand")) {
-                String own = command != null ? command : general;
-                command = WrapperCommand.with(own == null ? "" : own, path, false);
+                command = WrapperCommand.forPath(path);
             }
             lines = set(lines, name, command);
         }
@@ -245,15 +253,18 @@ final class InstanceCfg {
         return command != null && WrapperCommand.isOldPreLaunch(command, brand, false);
     }
 
-    static List<String> uninstall(List<String> original, List<String> launcher, String brand) {
+    /** replaced is the wrapper command that the instance had before the installation, or null. */
+    static List<String> uninstall(List<String> original, List<String> launcher, String brand, String replaced) {
         List<String> lines = withoutMisplaced(original, brand);
         boolean found = lines != original;
         String wrapper = value(lines, "WrapperCommand", "");
         if (WrapperCommand.contains(wrapper, false)) {
             found = true;
-            // An empty line hides the command in the settings of the launcher.
             String own = WrapperCommand.without(wrapper, false);
-            lines = set(lines, "WrapperCommand", own.isEmpty() && value(launcher, "WrapperCommand", "").isEmpty() ? null : own);
+            if (own.isEmpty()) own = replaced;
+            // An empty one hides the command in the settings of the launcher. Without that, ours could still start from there.
+            if (own == null && WrapperCommand.contains(value(launcher, "WrapperCommand", ""), false)) own = "";
+            lines = set(lines, "WrapperCommand", own);
         }
         if (isOldPreLaunch(value(lines, "PreLaunchCommand"), brand)) {
             found = true;

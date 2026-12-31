@@ -6,7 +6,8 @@ import java.util.Locale;
 
 /**
  * Edits the text of wrapper commands and pre-launch commands. Keep in step with common/wrapper_command.h.
- * A launcher runs "&lt;wrapper command&gt; &lt;java&gt; &lt;arguments&gt;". Ours is the last argument, so that Java follows directly.
+ * A launcher runs "&lt;wrapper command&gt; &lt;java&gt; &lt;arguments&gt;". An installation replaces the whole
+ * command with ours. Older versions added ours to the command of the player.
  */
 final class WrapperCommand {
     static final String FILE_NAME = "toolscreen-wrapper.exe";
@@ -99,9 +100,9 @@ final class WrapperCommand {
         return rest.toString().trim();
     }
 
-    static String with(String command, String path, boolean posix) {
-        String own = without(command, posix);
-        return (own.isEmpty() ? "" : own + " ") + "\"" + path + "\"";
+    /** Our command. ATLauncher, which has no quotes, gets the path as it is. */
+    static String forPath(String path) {
+        return "\"" + path + "\"";
     }
 
     /** ATLauncher splits at white space and has no quotes. Double quotes can only be there because the player wrote them. */
@@ -127,19 +128,6 @@ final class WrapperCommand {
             if (!word.isEmpty() && !contains(splitInAtLauncher(word))) words.add(word);
         }
         return words;
-    }
-
-    /** ATLauncher puts Java and its arguments in place of %command%, or at the end. */
-    static String withInAtLauncher(String command, String path) {
-        List<String> words = ownWords(command);
-        int place = words.indexOf("%command%");
-        words.add(place < 0 ? words.size() : place, path);
-        return String.join(" ", words);
-    }
-
-    /** ATLauncher makes one argument of Java and its arguments then, for a script. */
-    static boolean isScriptInAtLauncher(String command) {
-        return command.contains("%\"command\"%");
     }
 
     /** Whether a pre-launch command starts the installer, as older versions set it up. */

@@ -103,8 +103,6 @@ class InstallerWindowsTest {
         File folder = temp.toFile();
         assertEquals(title + "Modrinth App runs this instance in a sandbox, and Toolscreen can\u2019t load there. Turn off sandboxing "
             + "for this instance, then try again.", windows.failed(Failure.sandbox()).plainText());
-        assertEquals(title + "The wrapper command in ATLauncher contains %\"command\"%, and Toolscreen can\u2019t be combined with it. "
-            + "Remove that command, then try again.", windows.failed(Failure.wrapperScript()).plainText());
         assertEquals(title + "ATLauncher can\u2019t use the folder of Toolscreen, because its path has a space:\n\n" + folder,
             windows.failed(Failure.spaceInPath(folder)).plainText());
         assertEquals(title + "The launcher can\u2019t use the folder of Toolscreen, because its path has a $:\n\n" + folder,

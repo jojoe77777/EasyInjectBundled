@@ -24,14 +24,14 @@ launcher workflows without requiring Java to run the installer:
 | Launcher | Native setup behavior |
 | --- | --- |
 | Prism / MultiMC | Set the wrapper command in `[General]`, and copy the commands from the launcher settings if the instance used those; restart the launcher after setup |
-| ATLauncher | Wait for the launcher to close and set the wrapper command in its launcher JSON settings, before `%command%` if the player's command has that |
+| ATLauncher | Wait for the launcher to close and set the wrapper command in its launcher JSON settings |
 | Modrinth | Detect default/custom profile directories, set the wrapper hook in legacy or current SQLite/JSONB settings, preserve unrelated overrides, and refuse sandboxed instances, which Modrinth App does not start with a wrapper |
 | MCSR Launcher | Detect managed instances before copying files and direct the user to the launcher's built-in ToolScreen option |
 
-The installer keeps a wrapper command of the player and puts its own last, so that Java follows directly. It removes the
-pre-launch command of older versions and leaves any other pre-launch command alone. Uninstalling removes only its own
-commands. If the player has turned the commands off in ATLauncher, the installation hides them and keeps the old file as
-`instance.json.before-toolscreen`, from which the uninstallation restores them. The shared code for this is in `common/wrapper_command.h`, `common/instance_cfg.h`, `common/instance_json.h` and
+The installer replaces the whole wrapper command with its own. It keeps one that the instance had in the file
+`wrapper-command.before-toolscreen`, from which the uninstallation brings it back. It removes the
+pre-launch command of older versions and leaves any other pre-launch command alone. If the player has turned the commands off in ATLauncher, the installation hides them and keeps the old file as
+`instance.json.before-toolscreen`, from which the uninstallation restores them. The shared code for this is in `common/wrapper_command.h`, `common/replaced_command.h`, `common/instance_cfg.h`, `common/instance_json.h` and
 `common/modrinth.h`; the JAR writes the same values.
 
 ## The wrapper folder

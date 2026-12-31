@@ -1,5 +1,6 @@
 #pragma once
 
+#include "replaced_command.h"
 #include "wrapper_command.h"
 #include <cstdint>
 #include <optional>
@@ -250,6 +251,14 @@ inline bool removeMisplaced(Lines& lines, const std::string& brand) {
     return true;
 }
 
+inline ReplacedCommand::Current currentWrapper(const Lines& lines) {
+    const auto own = value(lines, "WrapperCommand");
+    if (!own || !overridesCommands(lines)) return {};
+    const auto rest = WrapperCommand::without(*own);
+    if (rest.empty() && WrapperCommand::contains(*own)) return {{}, true};
+    return {rest};
+}
+
 // The launcher takes a command from its own settings while the instance does not override the commands, or has no line for that one.
 inline Lines install(Lines lines, const Lines& launcher, const std::string& path, const std::string& brand) {
     removeMisplaced(lines, brand);
@@ -261,21 +270,23 @@ inline Lines install(Lines lines, const Lines& launcher, const std::string& path
         const auto isOldCommand = [&] { return name == "PreLaunchCommand" && command && WrapperCommand::isOurPreLaunch(*command, brand); };
         if (isOldCommand()) command = general;
         if (isOldCommand()) command = "";
-        if (name == "WrapperCommand") command = WrapperCommand::with(command ? *command : general.value_or(""), path);
+        if (name == "WrapperCommand") command = WrapperCommand::forPath(path);
         set(lines, name, command);
     }
     return lines;
 }
 
-inline Lines uninstall(const Lines& original, const Lines& launcher, const std::string& brand) {
+// replaced is the wrapper command that the instance had before the installation, if any.
+inline Lines uninstall(const Lines& original, const Lines& launcher, const std::string& brand, const std::optional<std::string>& replaced = {}) {
     auto lines = original;
     bool isFound = removeMisplaced(lines, brand);
     const auto wrapper = value(lines, "WrapperCommand"), preLaunch = value(lines, "PreLaunchCommand");
     if (wrapper && WrapperCommand::contains(*wrapper)) {
         isFound = true;
-        // An empty line hides the command in the settings of the launcher.
         std::optional<std::string> own = WrapperCommand::without(*wrapper);
-        if (own->empty() && value(launcher, "WrapperCommand").value_or("").empty()) own.reset();
+        if (own->empty()) own = replaced;
+        // An empty one hides the command in the settings of the launcher. Without that, ours could still start from there.
+        if (!own && WrapperCommand::contains(value(launcher, "WrapperCommand").value_or(""))) own = "";
         set(lines, "WrapperCommand", own);
     }
     if (preLaunch && WrapperCommand::isOurPreLaunch(*preLaunch, brand)) {

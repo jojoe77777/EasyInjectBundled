@@ -37,7 +37,7 @@ static void testLayout() {
         installed(brand, instance), installed(brand, longName), confirmUninstall(brand, longName), setup(brand),
         defender(brand, dlls), defender(brand, longName), defenderManual(brand, dlls),
         managedByMcsr(brand), installFailed(brand, cannotAccess(longName / L"instance.cfg")),
-        installFailed(brand, {Failure::Reason::Sandbox}), installFailed(brand, {Failure::Reason::WrapperScript}),
+        installFailed(brand, {Failure::Reason::Sandbox}),
         installFailed(brand, {Failure::Reason::SpaceInPath, longName.wstring()}), installFailed(brand, {Failure::Reason::DollarInPath, longName.wstring()}),
         installFailed(brand, other(std::string(300, 'x'))), updateAvailable(brand, L"1.6.0", L"https://example.com"),
         downloadingUpdate(brand, L"1.6.0"), downloading(brand, longName / L"Toolscreen.exe")};
@@ -104,10 +104,6 @@ static void testFailures() {
                 "Toolscreen could not be installed\nModrinth App runs this instance in a sandbox, and Toolscreen can\xE2\x80\x99t load there. "
                 "Turn off sandboxing for this instance, then try again.",
             "a sandboxed instance");
-    require(failed(Unsupported(Unsupported::Problem::Script)) ==
-                "Toolscreen could not be installed\nThe wrapper command in ATLauncher contains %\"command\"%, and Toolscreen can\xE2\x80\x99t be "
-                "combined with it. Remove that command, then try again.",
-            "a wrapper command that is a script");
     require(failed(Unsupported(Unsupported::Problem::Space, dlls.u8string())) ==
                 "Toolscreen could not be installed\nATLauncher can\xE2\x80\x99t use the folder of Toolscreen, because its path has a space:\n" + dlls.u8string(),
             "a space in the path");

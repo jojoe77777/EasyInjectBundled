@@ -44,7 +44,7 @@ enum Answer {
 
 // Why something could not be installed or uninstalled.
 struct Failure {
-    enum class Reason { Other, File, Launcher, Modrinth, Sandbox, WrapperScript, SpaceInPath, DollarInPath };
+    enum class Reason { Other, File, Launcher, Modrinth, Sandbox, SpaceInPath, DollarInPath };
     Reason reason = Reason::Other;
     std::wstring detail; // The path of the file or folder, the name of the launcher, or what went wrong.
 };
@@ -69,7 +69,6 @@ inline Failure failureOf(const std::exception& exception) {
     if (const auto* error = dynamic_cast<const WrapperCommand::Unsupported*>(&exception)) {
         using Problem = WrapperCommand::Unsupported::Problem;
         const auto reason = error->problem == Problem::Sandbox  ? Failure::Reason::Sandbox
-                            : error->problem == Problem::Script ? Failure::Reason::WrapperScript
                             : error->problem == Problem::Space  ? Failure::Reason::SpaceInPath
                                                                 : Failure::Reason::DollarInPath;
         return {reason, decode(error->what())};
@@ -160,10 +159,6 @@ inline std::vector<Block> failureBlocks(const Brand& brand, const Failure& failu
         return {{Kind::Text,
                  {{L"Modrinth App runs this instance in a sandbox, and " + brand.name +
                    L" can\u2019t load there. Turn off sandboxing for this instance, then try again."}}}};
-    case Failure::Reason::WrapperScript:
-        return {{Kind::Text,
-                 {{L"The wrapper command in ATLauncher contains %\"command\"%, and " + brand.name +
-                   L" can\u2019t be combined with it. Remove that command, then try again."}}}};
     case Failure::Reason::SpaceInPath:
         return {{Kind::Text, {{L"ATLauncher can\u2019t use the folder of " + brand.name + L", because its path has a space:"}}},
                 {Kind::Path, {{failure.detail}}}};

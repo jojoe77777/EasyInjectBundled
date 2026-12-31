@@ -1,5 +1,6 @@
 #pragma once
 #include "../third_party/nlohmann/json.hpp"
+#include "replaced_command.h"
 #include "wrapper_command.h"
 
 // instance.json of ATLauncher, and configs/ATLauncher.json for all instances. A command that is missing in the instance comes from there.
@@ -59,7 +60,7 @@ inline std::string install(Json root, const Json& general, const std::string& pa
             if (has(general, key)) launcher[key] = NO_COMMAND;
         }
     }
-    launcher["wrapperCommand"] = WrapperCommand::withInAtLauncher(activeWrapper(launcher, general), path);
+    launcher["wrapperCommand"] = path;
     launcher["enableCommands"] = true;
     if (WrapperCommand::isOurPreLaunch(text(launcher, "preLaunchCommand"), brand)) {
         launcher.erase("preLaunchCommand");
@@ -69,6 +70,18 @@ inline std::string install(Json root, const Json& general, const std::string& pa
     return write(root);
 }
 
+inline ReplacedCommand::Current currentWrapper(const Json& root, const Json& general) {
+    const auto launcher = launcherOf(root);
+    if (!has(launcher, "wrapperCommand")) {
+        // Only this instance has the commands of the launcher turned on. It stays so with a command of its own.
+        const auto shared = isEnabled(Json::object(), general) ? "" : WrapperCommand::withoutInAtLauncher(activeWrapper(launcher, general));
+        return {shared.empty() ? std::nullopt : std::optional(shared)};
+    }
+    const auto own = text(launcher, "wrapperCommand"), rest = WrapperCommand::withoutInAtLauncher(own);
+    if (rest.empty() && WrapperCommand::containsInAtLauncher(own)) return {{}, true};
+    return {isEnabled(launcher, general) ? std::optional(rest) : std::nullopt};
+}
+
 inline bool hasOnlyOurCommands(const Json& launcher) {
     for (const auto* key : {"preLaunchCommand", "postExitCommand"})
         if (has(launcher, key) && text(launcher, key) != NO_COMMAND) return false;
@@ -76,8 +89,9 @@ inline bool hasOnlyOurCommands(const Json& launcher) {
     return WrapperCommand::containsInAtLauncher(wrapper) && WrapperCommand::withoutInAtLauncher(wrapper).empty();
 }
 
-// before is the copy for which needsCopy asked, or null.
-inline std::string uninstall(Json root, const Json& general, const std::string& brand, const Json& before = nullptr) {
+// before is the copy for which needsCopy asked, or null. replaced is the wrapper command that the instance had, if any.
+inline std::string uninstall(Json root, const Json& general, const std::string& brand, const Json& before = nullptr,
+                             const std::optional<std::string>& replaced = {}) {
     if (!root.contains("launcher")) return write(root);
     auto& launcher = root["launcher"];
     if (before.is_object() && hasOnlyOurCommands(launcher)) {
@@ -89,7 +103,8 @@ inline std::string uninstall(Json root, const Json& general, const std::string& 
         restore("enableCommands");
         for (const auto* key : COMMANDS) restore(key);
         if (WrapperCommand::isOurPreLaunch(text(launcher, "preLaunchCommand"), brand)) launcher.erase("preLaunchCommand");
-        const auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        if (own.empty()) own = replaced.value_or("");
         if (has(launcher, "wrapperCommand") && own.empty()) launcher.erase("wrapperCommand");
         else if (WrapperCommand::containsInAtLauncher(text(launcher, "wrapperCommand"))) launcher["wrapperCommand"] = own;
         return write(root);
@@ -97,7 +112,8 @@ inline std::string uninstall(Json root, const Json& general, const std::string& 
     bool isFound = false;
     if (WrapperCommand::containsInAtLauncher(text(launcher, "wrapperCommand"))) {
         isFound = true;
-        const auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        auto own = WrapperCommand::withoutInAtLauncher(text(launcher, "wrapperCommand"));
+        if (own.empty()) own = replaced.value_or("");
         if (own.empty() || own == WrapperCommand::withoutInAtLauncher(activeWrapper(Json::object(), general))) launcher.erase("wrapperCommand");
         else launcher["wrapperCommand"] = own;
     }

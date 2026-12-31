@@ -38,8 +38,9 @@ static void testInstanceJson() {
     const auto install = [](const std::string &text, const std::string &general = "{}") {
         return Json::parse(InstanceJson::install(InstanceJson::parse(text), Json::parse(general), WRAPPER, BRAND));
     };
-    const auto uninstall = [](const Json &root, const std::string &general = "{}", const std::string &before = "null") {
-        return Json::parse(InstanceJson::uninstall(root, Json::parse(general), BRAND, Json::parse(before)));
+    const auto uninstall = [](const Json &root, const std::string &general = "{}", const std::string &before = "null",
+                              const std::optional<std::string> &replaced = {}) {
+        return Json::parse(InstanceJson::uninstall(root, Json::parse(general), BRAND, Json::parse(before), replaced));
     };
     const auto usesWrapper = [](const std::string &text, const std::string &general = "{}") {
         return InstanceJson::usesWrapper(InstanceJson::parse(text), Json::parse(general));
@@ -59,14 +60,26 @@ static void testInstanceJson() {
             "ATLauncher uninstall of an old setup");
 
     const auto own = install(R"({"launcher":{"preLaunchCommand":"run","enableCommands":true,"wrapperCommand":"a %command% b","postExitCommand":"x"}})");
-    require(wrapper(own) == "a " + WRAPPER + " %command% b" && own["launcher"]["preLaunchCommand"] == "run", "ATLauncher keeps the player's commands");
-    const auto kept = uninstall(own);
+    require(wrapper(own) == WRAPPER && own["launcher"]["preLaunchCommand"] == "run", "ATLauncher replaces only the wrapper command");
+    const auto kept = uninstall(own, "{}", "null", "a %command% b");
     require(wrapper(kept) == "a %command% b" && kept["launcher"]["enableCommands"] == true && kept["launcher"]["postExitCommand"] == "x",
-            "ATLauncher uninstall keeps the player's commands");
-
+            "ATLauncher uninstall brings the wrapper command back");
+    auto older = own;
+    older["launcher"]["wrapperCommand"] = "a " + WRAPPER + " %command% b";
+    require(install(older.dump()) == own && wrapper(uninstall(older)) == "a %command% b", "an older version added ours in ATLauncher");
     const std::string general = R"({"enableCommands":true,"wrapperCommand":"general","preLaunchCommand":"y"})";
+    const auto current = [](const std::string &launcher, const std::string &settings = "{}") {
+        const auto found = InstanceJson::currentWrapper(InstanceJson::parse(R"({"launcher":)" + launcher + "}"), Json::parse(settings));
+        return found.isOurs ? "ours" : found.own.value_or("-");
+    };
+    require(current(older["launcher"].dump()) == "a %command% b" && current(own["launcher"].dump()) == "ours" && current("{}") == "-" &&
+                current(R"({"wrapperCommand":"x"})") == "-" && current(R"({"wrapperCommand":"x"})", R"({"enableCommands":true})") == "x" &&
+                current(R"({"enableCommands":true})", R"({"enableCommands":false,"wrapperCommand":"g"})") == "g" && current("{}", general) == "-" &&
+                current(R"({"enableCommands":false,"wrapperCommand":")" + WRAPPER + "\"}") == "ours",
+            "what is replaced in ATLauncher");
+
     const auto copied = install("{}", general);
-    require(wrapper(copied) == "general " + WRAPPER && !copied["launcher"].contains("preLaunchCommand"), "ATLauncher copies only the wrapper");
+    require(wrapper(copied) == WRAPPER && !copied["launcher"].contains("preLaunchCommand"), "ATLauncher copies no command of its settings");
     require(uninstall(copied, general)["launcher"].empty(), "ATLauncher uses the wrapper of its settings again");
     require(wrapper(install("{}", R"({"enableCommands":false,"wrapperCommand":"off"})")) == WRAPPER, "a wrapper that is turned off");
     require(wrapper(install(R"({"launcher":{"enableCommands":false,"wrapperCommand":"off"}})", general)) == WRAPPER, "turned off in the instance");
@@ -113,7 +126,7 @@ static void testInstanceJson() {
     auto offLater = install(R"({"launcher":{"enableCommands":true,"preLaunchCommand":"P.bat","wrapperCommand":"mine"}})");
     offLater["launcher"]["enableCommands"] = false;
     require(InstanceJson::needsCopy(offLater, Json::object(), false), "a copy of commands that the player turned off later");
-    require(sorted(uninstall(install(offLater.dump()), "{}", offLater.dump())["launcher"]) ==
+    require(sorted(uninstall(install(offLater.dump()), "{}", offLater.dump(), "mine")["launcher"]) ==
                 nlohmann::json::parse(R"({"enableCommands":false,"preLaunchCommand":"P.bat","wrapperCommand":"mine"})"),
             "restore commands that the player turned off later");
     // Our old pre-launch command had hidden the one of the settings.
@@ -121,8 +134,8 @@ static void testInstanceJson() {
     const auto old = install(R"({"launcher":{"enableCommands":true,"preLaunchCommand":"\"$INST_DIR/Toolscreen.exe\" --prelaunch"}})", offCommand);
     require(sorted(old["launcher"]) == nlohmann::json::parse(hidden) && uninstall(old, offCommand)["launcher"].empty(), "upgrade with commands that are turned off");
     const std::string same = R"({"launcher":{"enableCommands":true,"wrapperCommand":"off"}})";
-    require(sorted(uninstall(install(same, off), off)) == nlohmann::json::parse(same), "the settings have the same wrapper, but it is turned off");
-    rejects([&] { install(R"({"launcher":{"enableCommands":true,"wrapperCommand":"sh -c %\"command\"%"}})"); }, "ATLauncher with one argument");
+    require(sorted(uninstall(install(same, off), off, "null", "off")) == nlohmann::json::parse(same), "the settings have the same wrapper, but it is turned off");
+    require(wrapper(install(R"({"launcher":{"enableCommands":true,"wrapperCommand":"sh -c %\"command\"%"}})")) == WRAPPER, "a script in ATLauncher is replaced");
     require(uninstall(InstanceJson::parse(R"({"launcher":{"enableCommands":true}})"))["launcher"]["enableCommands"] == true,
             "ATLauncher uninstall without a command changes nothing");
 }
@@ -156,8 +169,8 @@ static void testCommandPath(const std::filesystem::path &root) {
 static void printValues(const std::string &path) {
     const auto line = [&](const InstanceCfg::Lines &lines) { return InstanceCfg::install(lines, {}, path, BRAND)[1]; };
     std::cout << "Prism      " << line({"[General]", "ConfigVersion=1.2"}) << "\nMultiMC    " << line({"[General]"})
-              << "\nATLauncher " << InstanceJson::Json(WrapperCommand::withInAtLauncher("", path)).dump() << "\nModrinth   "
-              << WrapperCommand::with("", path, true) << '\n';
+              << "\nATLauncher " << InstanceJson::Json(path).dump() << "\nModrinth   "
+              << WrapperCommand::forPath(path) << '\n';
 }
 
 static void testRestartCommand(const std::filesystem::path &root) {
@@ -297,8 +310,10 @@ int main(int argc, char **) {
             require(query.row(), "legacy row");
             return query.text(0);
         };
-        const auto change = [](const Modrinth::Profile &target, bool installs) {
-            Modrinth::update(target, installs ? std::optional(WRAPPER) : std::nullopt, BRAND);
+        const auto change = [&](const Modrinth::Profile &target, bool installs) {
+            const auto folder = root / "replaced" / target.path;
+            fs::create_directories(folder);
+            Modrinth::update(target, folder, installs ? std::optional(WRAPPER) : std::nullopt, BRAND);
         };
         for (int i = 0; i < 2; ++i)
             change(*profile, true);
@@ -306,9 +321,9 @@ int main(int argc, char **) {
         change(*profile, false);
         require(hooks("quoted ' profile") == "-|-|-", "legacy uninstall");
         change({old, "other"}, true);
-        require(hooks("other") == "gamescope -- " + QUOTED + "|echo sentinel|-", "legacy install keeps the player's hooks");
+        require(hooks("other") == QUOTED + "|echo sentinel|-", "legacy install replaces only the wrapper");
         change({old, "other"}, false);
-        require(hooks("other") == "gamescope --|echo sentinel|-", "legacy uninstall keeps the player's hooks");
+        require(hooks("other") == "gamescope --|echo sentinel|-", "legacy uninstall brings the wrapper back");
         change({old, "upgrade"}, true);
         require(hooks("upgrade") == QUOTED + "|-|bye", "legacy upgrade");
         Modrinth::checkSandbox(*profile);
@@ -342,20 +357,20 @@ int main(int argc, char **) {
             change(*current, true);
         {
             const auto j = overrides("id1");
-            require(j["hooks"]["wrapper"] == "game\\ scope -f " + QUOTED && j["hooks"]["pre_launch"] == "echo existing" &&
+            require(j["hooks"]["wrapper"] == QUOTED && j["hooks"]["pre_launch"] == "echo existing" &&
                         j["hooks"]["post_exit"] == "echo done" && j["memory"] == 8192 && j["java"] == "ARM64",
-                    "keep the player's hooks and preserve JSONB siblings");
+                    "replace only the wrapper and preserve JSONB siblings");
             Modrinth::Database db(modern);
             require(scalar(db, "PRAGMA journal_mode") == "wal", "preserve WAL mode");
         }
         change(*current, false);
         require(overrides("id1") == before, "current uninstall");
         change({modern, "empty"}, true);
-        require(overrides("id2")["hooks"]["wrapper"] == "mangohud " + QUOTED, "the wrapper from the settings of the app is copied");
+        require(overrides("id2")["hooks"]["wrapper"] == QUOTED, "ours hides the wrapper from the settings of the app");
         change({modern, "empty"}, false);
         require(overrides("id2").dump() == "{}", "create missing overrides and clear empty hooks");
         change({modern, "upgrade"}, true);
-        require(overrides("id3").dump() == R"({"hooks":{"wrapper":"mangohud \")" + WRAPPER + R"(\""}})", "current upgrade");
+        require(overrides("id3").dump() == R"({"hooks":{"wrapper":"\")" + WRAPPER + R"(\""}})", "current upgrade");
         {
             Modrinth::Database db(modern, true);
             db.exec("UPDATE instance_launch_overrides SET overrides=jsonb('{\"hooks\":{\"wrapper\":\"\"}}') WHERE instance_id='id3'");

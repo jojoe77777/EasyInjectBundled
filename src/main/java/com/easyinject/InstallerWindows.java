@@ -17,7 +17,7 @@ final class InstallerWindows {
 
     /** Why an installation failed. */
     static final class Failure {
-        private enum Kind { FILE, LAUNCHER, MODRINTH, SANDBOX, WRAPPER_SCRIPT, SPACE_IN_PATH, DOLLAR_IN_PATH, OTHER }
+        private enum Kind { FILE, LAUNCHER, MODRINTH, SANDBOX, SPACE_IN_PATH, DOLLAR_IN_PATH, OTHER }
 
         // CopyFile reports a full disk with the same exception as a file that is in use.
         private static final long FULL_DISK = 100L * 1024 * 1024;
@@ -48,10 +48,6 @@ final class InstallerWindows {
         /** Modrinth App would run the instance in a sandbox. */
         static Failure sandbox() {
             return new Failure(Kind.SANDBOX, null);
-        }
-
-        static Failure wrapperScript() {
-            return new Failure(Kind.WRAPPER_SCRIPT, null);
         }
 
         static Failure spaceInPath(File folder) {
@@ -144,10 +140,6 @@ final class InstallerWindows {
             case SANDBOX:
                 window.text("Modrinth App runs this instance in a sandbox, and " + brand
                     + " can\u2019t load there. Turn off sandboxing for this instance, then try again.");
-                break;
-            case WRAPPER_SCRIPT:
-                window.text("The wrapper command in ATLauncher contains %\"command\"%, and " + brand
-                    + " can\u2019t be combined with it. Remove that command, then try again.");
                 break;
             case SPACE_IN_PATH:
                 window.text("ATLauncher can\u2019t use the folder of " + brand + ", because its path has a space:").path(failure.value);

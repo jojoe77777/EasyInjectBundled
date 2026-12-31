@@ -155,10 +155,10 @@ inline void checkSandbox(const Profile &profile) {
         throw WrapperCommand::Unsupported(WrapperCommand::Unsupported::Problem::Sandbox);
 }
 
-// The app takes a hook from its own settings while the instance has none. No path uninstalls.
+// The app takes a hook from its own settings while the instance has none. No path uninstalls. directory is the folder of the instance.
 // Read-modify-write under one writer transaction so another app cannot lose
 // unrelated launch overrides between our SELECT and UPDATE. WAL remains intact.
-inline void update(const Profile &profile, const std::optional<std::string> &path, const std::string &brand) {
+inline void update(const Profile &profile, const fs::path &directory, const std::optional<std::string> &path, const std::string &brand) {
     Database db(profile.database, true);
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -181,15 +181,22 @@ inline void update(const Profile &profile, const std::optional<std::string> &pat
                 general = WrapperCommand::without(query.text(0), true);
         }
         const auto has = [&](const char *name) { return hooks.contains(name) && hooks[name].is_string(); };
-        const auto wrapper = has("wrapper") ? hooks["wrapper"].get<std::string>() : general;
+        const auto wrapper = has("wrapper") ? hooks["wrapper"].get<std::string>() : "";
+        const bool hasOurs = WrapperCommand::contains(wrapper, true);
+        std::optional<std::string> own;
+        if (has("wrapper"))
+            own = WrapperCommand::without(wrapper, true);
+        const bool isOurs = hasOurs && own->empty();
         if (path) {
-            hooks["wrapper"] = WrapperCommand::with(wrapper, *path, true);
-        } else if (has("wrapper") && WrapperCommand::contains(wrapper, true)) {
-            const auto own = WrapperCommand::without(wrapper, true);
-            if (own == general)
+            ReplacedCommand::save(directory, {isOurs ? std::nullopt : own, isOurs});
+            hooks["wrapper"] = WrapperCommand::forPath(*path);
+        } else if (hasOurs) {
+            if (isOurs)
+                own = ReplacedCommand::read(directory);
+            if (!own || (*own == general && !own->empty()))
                 hooks.erase("wrapper");
             else
-                hooks["wrapper"] = own;
+                hooks["wrapper"] = *own;
         }
         if (has("pre_launch") && WrapperCommand::isOurPreLaunch(hooks["pre_launch"].get<std::string>(), brand, true))
             hooks.erase("pre_launch");

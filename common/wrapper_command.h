@@ -4,13 +4,14 @@
 #include <vector>
 
 // Edits the text of wrapper commands and pre-launch commands. Paths and commands are UTF-8.
-// A launcher runs "<wrapper command> <java> <arguments>". Ours is the last argument, so that Java follows directly.
+// A launcher runs "<wrapper command> <java> <arguments>". An installation replaces the whole command with ours. Older versions added
+// ours to the command of the player.
 namespace WrapperCommand {
 constexpr const char* FILE_NAME = "toolscreen-wrapper.exe";
 
 // Something in the player's setup that a wrapper command does not work with. The text is the path that has the problem, or empty.
 struct Unsupported : std::runtime_error {
-    enum class Problem { Sandbox, Script, Space, Dollar };
+    enum class Problem { Sandbox, Space, Dollar };
     Problem problem;
     explicit Unsupported(Problem problem, const std::string& path = {}) : std::runtime_error(path), problem(problem) {}
 };
@@ -81,10 +82,8 @@ inline std::string without(std::string command, bool isPosix = false, const std:
     return trim(command);
 }
 
-inline std::string with(const std::string& command, const std::string& path, bool isPosix = false) {
-    const auto own = without(command, isPosix);
-    return (own.empty() ? "" : own + " ") + "\"" + path + "\"";
-}
+// Our command. ATLauncher, which has no quotes, gets the path as it is.
+inline std::string forPath(const std::string& path) { return "\"" + path + "\""; }
 
 // ATLauncher splits at white space and has no quotes. Double quotes are read here, because a player can have written our path in
 // them. An apostrophe is a part of the path.
@@ -121,16 +120,6 @@ inline std::string withoutInAtLauncher(const std::string& command) {
     std::vector<std::string> result;
     for (const auto& word : words(without(command, false, AT_LAUNCHER_QUOTES)))
         if (!contains(word, false, AT_LAUNCHER_QUOTES)) result.push_back(word);
-    return join(result);
-}
-
-// ATLauncher puts Java and its arguments in place of %command%, or at the end. For %"command"% it makes one argument of them.
-inline std::string withInAtLauncher(const std::string& command, const std::string& path) {
-    if (command.find("%\"command\"%") != std::string::npos) throw Unsupported(Unsupported::Problem::Script);
-    auto result = words(withoutInAtLauncher(command));
-    auto place = result.begin();
-    while (place != result.end() && *place != "%command%") ++place;
-    result.insert(place, path);
     return join(result);
 }
 

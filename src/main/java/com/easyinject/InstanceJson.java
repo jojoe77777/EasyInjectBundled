@@ -59,6 +59,11 @@ final class InstanceJson {
         return false;
     }
 
+    /** Whether ATLauncher runs commands for this instance. */
+    static boolean hasActiveCommands(JsonObject root, JsonObject settings) {
+        return enablesCommands(launcher(root), settings);
+    }
+
     /** The one that ATLauncher uses now. settings is its configs/ATLauncher.json, or null. */
     static String activeWrapper(JsonObject root, JsonObject settings) {
         JsonObject launcher = launcher(root);
@@ -91,6 +96,20 @@ final class InstanceJson {
         return false;
     }
 
+    /** What an installation is about to replace. */
+    static ReplacedCommand currentWrapper(JsonObject root, JsonObject settings) {
+        JsonObject launcher = launcher(root);
+        String command = command(launcher, "wrapperCommand");
+        if (command == null) {
+            // Only this instance has the commands of the launcher turned on. It stays so with a command of its own.
+            String shared = enablesCommands(new JsonObject(), settings) ? "" : WrapperCommand.withoutInAtLauncher(activeWrapper(root, settings));
+            return new ReplacedCommand(shared.isEmpty() ? null : shared, false);
+        }
+        String own = WrapperCommand.withoutInAtLauncher(command);
+        boolean isOurs = own.isEmpty() && hasWrapper(launcher);
+        return new ReplacedCommand(isOurs || !enablesCommands(launcher, settings) ? null : own, isOurs);
+    }
+
     /** ATLauncher takes each command that the instance does not have from its own settings. */
     static String install(JsonObject root, JsonObject settings, String path, String brand) {
         JsonObject result = root.deepCopy();
@@ -101,7 +120,7 @@ final class InstanceJson {
                 if (command(settings, name) != null) launcher.addProperty(name, NO_COMMAND);
             }
         }
-        launcher.addProperty("wrapperCommand", WrapperCommand.withInAtLauncher(activeWrapper(root, settings), path));
+        launcher.addProperty("wrapperCommand", path);
         launcher.addProperty("enableCommands", true);
         // An older version turned the commands on for its own one.
         if (removeOldPreLaunch(launcher, brand) && command(settings, "preLaunchCommand") != null && !enablesCommands(new JsonObject(), settings)) {
@@ -111,17 +130,21 @@ final class InstanceJson {
         return write(result);
     }
 
-    /** before is the copy for which needsCopy asked, or null. */
-    static String uninstall(JsonObject root, JsonObject settings, JsonObject before, String brand) {
+    /**
+     * before is the copy for which needsCopy asked, or null. replaced is the wrapper command that the instance had before the
+     * installation, or null.
+     */
+    static String uninstall(JsonObject root, JsonObject settings, JsonObject before, String brand, String replaced) {
         JsonObject result = root.deepCopy();
         JsonObject launcher = launcher(result);
         boolean installed = hasWrapper(launcher);
         if (before != null && installed && hasOnlyOurCommands(launcher)) {
-            restore(launcher, launcher(before), brand);
+            restore(launcher, launcher(before), brand, replaced);
             return write(result);
         }
         if (installed) {
             String own = WrapperCommand.withoutInAtLauncher(command(launcher, "wrapperCommand"));
+            if (own.isEmpty() && replaced != null) own = replaced;
             String general = activeWrapper(new JsonObject(), settings);
             // ATLauncher cannot start an instance whose command is an empty string.
             if (own.isEmpty() || own.equals(WrapperCommand.withoutInAtLauncher(general))) launcher.remove("wrapperCommand");
@@ -145,7 +168,7 @@ final class InstanceJson {
         return WrapperCommand.withoutInAtLauncher(command(launcher, "wrapperCommand")).isEmpty();
     }
 
-    private static void restore(JsonObject launcher, JsonObject before, String brand) {
+    private static void restore(JsonObject launcher, JsonObject before, String brand, String replaced) {
         launcher.remove("enableCommands");
         if (before.has("enableCommands")) launcher.add("enableCommands", before.get("enableCommands"));
         for (String name : COMMANDS) {
@@ -155,6 +178,7 @@ final class InstanceJson {
         removeOldPreLaunch(launcher, brand);
         if (!hasWrapper(launcher)) return;
         String own = WrapperCommand.withoutInAtLauncher(command(launcher, "wrapperCommand"));
+        if (own.isEmpty() && replaced != null) own = replaced;
         if (own.isEmpty()) launcher.remove("wrapperCommand");
         else launcher.addProperty("wrapperCommand", own);
     }

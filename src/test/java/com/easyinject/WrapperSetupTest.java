@@ -73,7 +73,7 @@ class WrapperSetupTest {
         String before = read(cfg) + "\n";
         install(cfg);
         String installed = read(cfg);
-        assertEquals("[General]\nWrapperCommand=\"mangohud \\\"" + wrapper + "\\\"\"\nPostExitCommand=\"bye\"\nOverrideCommands=true\n"
+        assertEquals("[General]\nWrapperCommand=\"\\\"" + wrapper + "\\\"\"\nPostExitCommand=\"bye\"\nOverrideCommands=true\n"
             + "ConfigVersion=1.2\nname=a\n", installed);
         install(cfg);
         assertEquals(installed, read(cfg));
@@ -98,10 +98,12 @@ class WrapperSetupTest {
         Path cfg = write("mmc/instances/a/instance.cfg", "ConfigVersion=1.2", "name=a", "OverrideCommands=true",
             "WrapperCommand=\"C:/My Tools/w.exe\" -x");
         install(cfg);
-        assertEquals("name=a\nOverrideCommands=true\nWrapperCommand=\\\"C:/My Tools/w.exe\\\" -x \\\"" + wrapper + "\\\"\n",
-            read(cfg));
+        assertEquals("name=a\nOverrideCommands=true\nWrapperCommand=\\\"" + wrapper + "\\\"\n", read(cfg));
+        assertEquals("\"C:/My Tools/w.exe\" -x", ReplacedCommand.read(cfg.getParent().toFile()));
+        install(cfg);
         uninstall(cfg);
         assertEquals("name=a\nOverrideCommands=true\nWrapperCommand=\\\"C:/My Tools/w.exe\\\" -x\n", read(cfg));
+        assertNull(ReplacedCommand.read(cfg.getParent().toFile()));
 
         // Prism can have both files, and an instance can be in another folder.
         write("both/multimc.cfg", "");
@@ -186,23 +188,23 @@ class WrapperSetupTest {
     }
 
     @Test
-    void atLauncherKeepsTheCommandsOfThePlayer() throws IOException {
+    void atLauncherReplacesOnlyTheWrapperCommand() throws IOException {
         if (wrapper.contains(" ")) return;
         String own = "{\"launcher\":{\"preLaunchCommand\":\"run\",\"enableCommands\":true,\"wrapperCommand\":\"a %command% b\","
             + "\"postExitCommand\":\"x\",\"memory\":4096},\"name\":\"\u65e5\u672c\"}";
         JsonObject installed = atInstall(own, null);
-        assertEquals("a " + wrapper + " %command% b", wrapperOf(installed));
+        assertEquals(wrapper, wrapperOf(installed));
         assertEquals("run", installed.getAsJsonObject("launcher").get("preLaunchCommand").getAsString());
         atUninstall();
         assertEquals(JsonParser.parseString(own), atInstance());
     }
 
     @Test
-    void atLauncherCopiesTheWrapperOfItsSettings() throws IOException {
+    void atLauncherHidesTheWrapperOfItsSettings() throws IOException {
         if (wrapper.contains(" ")) return;
         String general = "{\"enableCommands\":true,\"wrapperCommand\":\"general\",\"preLaunchCommand\":\"y\"}";
         JsonObject installed = atInstall("{}", general);
-        assertEquals("general " + wrapper, wrapperOf(installed));
+        assertEquals(wrapper, wrapperOf(installed));
         assertFalse(installed.getAsJsonObject("launcher").has("preLaunchCommand"));
         assertEquals(new JsonObject(), atUninstall());
         // A command that is turned off is not used.
@@ -263,6 +265,24 @@ class WrapperSetupTest {
         atInstall("{\"launcher\":{\"enableCommands\":false," + offLater + " " + wrapper + "\"}}", null);
         assertEquals(JsonParser.parseString("{\"enableCommands\":false," + offLater + "\"}"), atUninstall());
 
+        JsonObject on = atInstall("{\"launcher\":{\"enableCommands\":true," + offLater + "\"}}", null);
+        on.getAsJsonObject("launcher").addProperty("enableCommands", false);
+        atInstall(on.toString(), null);
+        assertEquals(JsonParser.parseString("{\"enableCommands\":false," + offLater + "\"}"), atUninstall());
+
+        // Only this instance has the commands of the launcher turned on.
+        atInstall("{\"launcher\":{\"enableCommands\":true}}", "{\"enableCommands\":false,\"wrapperCommand\":\"g\"}");
+        assertEquals(JsonParser.parseString("{\"enableCommands\":true,\"wrapperCommand\":\"g\"}"), atUninstall());
+
+        // The other way round: what the player has now counts, and not the copy from before.
+        atInstall("{\"launcher\":{\"enableCommands\":false,\"wrapperCommand\":\"old\"}}", null);
+        atInstall("{\"launcher\":{\"enableCommands\":true,\"wrapperCommand\":\"new\"}}", null);
+        assertEquals(JsonParser.parseString("{\"enableCommands\":true,\"wrapperCommand\":\"new\"}"), atUninstall());
+
+        atInstall("{\"launcher\":{\"enableCommands\":false}}", general);
+        atInstall("{\"launcher\":{}}", "{\"enableCommands\":true,\"wrapperCommand\":\"g\"}");
+        assertEquals(new JsonObject(), atUninstall());
+
         // Our old pre-launch command had hidden the one of the settings.
         String settings = "{\"enableCommands\":false,\"preLaunchCommand\":\"D:/gone.bat\"}";
         JsonObject upgraded = atInstall("{\"launcher\":{\"enableCommands\":true,\"preLaunchCommand\":\"" + OLD_JAR + "\"}}", settings);
@@ -281,17 +301,12 @@ class WrapperSetupTest {
     }
 
     @Test
-    void aScriptInAtLauncherIsRefused() throws IOException {
-        String script = "{\"enableCommands\":true,\"wrapperCommand\":\"sh -c %\\\"command\\\"%\"}";
-        for (boolean general : new boolean[] { false, true }) {
-            write("at/configs/ATLauncher.json", general ? script : "{}");
-            Path json = write("at/instances/a/instance.json", general ? "{}" : "{\"launcher\":" + script + "}");
-            String before = read(json);
-            InstallerWindows windows = new InstallerWindows("Toolscreen", "1");
-            assertTrue(windows.failed(find(json).findProblem(wrapperFolder)).plainText().contains("%\"command\"%"));
-            assertTrue(windows.failed(find(json).install(wrapperFolder).failure).plainText().contains("%\"command\"%"));
-            assertEquals(before, read(json));
-        }
+    void aScriptInAtLauncherIsReplaced() throws IOException {
+        if (wrapper.contains(" ")) return;
+        String script = "{\"launcher\":{\"enableCommands\":true,\"wrapperCommand\":\"sh -c %\\\"command\\\"%\"}}";
+        assertEquals(wrapper, wrapperOf(atInstall(script, null)));
+        atUninstall();
+        assertEquals(JsonParser.parseString(script), atInstance());
     }
 
     @Test
@@ -337,7 +352,7 @@ class WrapperSetupTest {
             prism.add("ConfigVersion=1.2");
             assertEquals("WrapperCommand=\"\\\"" + before + user[1] + after + "\\\"\"", InstanceCfg.install(prism, none, path, "Toolscreen").get(1));
             assertEquals("WrapperCommand=\\\"" + path + "\\\"", InstanceCfg.install(none, none, path, "Toolscreen").get(1));
-            assertEquals("\"" + path + "\"", WrapperCommand.with("", path, true));
+            assertEquals("\"" + path + "\"", WrapperCommand.forPath(path));
             JsonObject at = InstanceJson.parse(InstanceJson.install(new JsonObject(), null, path, "Toolscreen"));
             assertEquals(path, wrapperOf(at));
         }
@@ -397,13 +412,13 @@ class WrapperSetupTest {
         String before = overrides("id1");
         for (int i = 0; i < 2; i++) {
             assertTrue(modrinth("own").install(wrapperFolder).success);
-            assertEquals(before.replace("scope -f", "scope -f " + ours), overrides("id1"));
+            assertEquals(before.replace("game\\\\ scope -f", ours), overrides("id1"));
         }
         assertTrue(modrinth("own").uninstall().success);
         assertEquals(before, overrides("id1"));
 
         assertTrue(modrinth("empty").install(wrapperFolder).success);
-        assertEquals("{\"hooks\":{\"wrapper\":\"mangohud " + ours + "\"}}", overrides("id2"));
+        assertEquals("{\"hooks\":{\"wrapper\":\"" + ours + "\"}}", overrides("id2"));
         assertTrue(modrinth("empty").uninstall().success);
         assertEquals("{}", overrides("id2"));
         // An empty hook hides the one of the settings.
@@ -412,7 +427,7 @@ class WrapperSetupTest {
         assertEquals("{\"hooks\":{\"wrapper\":\"\"}}", overrides("id2"));
 
         assertTrue(modrinth("upgrade").install(wrapperFolder).success);
-        assertEquals("{\"hooks\":{\"wrapper\":\"mangohud " + ours + "\"}}", overrides("id3"));
+        assertEquals("{\"hooks\":{\"wrapper\":\"" + ours + "\"}}", overrides("id3"));
     }
 
     @Test
@@ -421,7 +436,7 @@ class WrapperSetupTest {
         String hooks = "SELECT ifnull(override_hook_wrapper,'-')||'|'||ifnull(override_hook_pre_launch,'-') FROM profiles WHERE path='";
         String ours = "\"" + wrapper + "\"";
         for (String name : new String[] { "own", "own", "empty", "upgrade" }) assertTrue(modrinth(name).install(wrapperFolder).success);
-        assertEquals("game\\ scope -f " + ours + "|echo existing", query(hooks + "own'"));
+        assertEquals(ours + "|echo existing", query(hooks + "own'"));
         assertEquals(ours + "|-", query(hooks + "empty'"));
         assertEquals(ours + "|-", query(hooks + "upgrade'"));
         for (String name : new String[] { "own", "empty" }) assertTrue(modrinth(name).uninstall().success);

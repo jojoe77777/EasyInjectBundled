@@ -10,13 +10,11 @@ class WrapperCommandTest {
     private static final String OURS = "\"" + PATH + "\"";
 
     @Test
-    void oursIsTheLastArgumentAndThereOnce() {
-        assertEquals(OURS, WrapperCommand.with("", PATH, false));
-        assertEquals("gamescope -f -- " + OURS, WrapperCommand.with(" gamescope -f -- ", PATH, false));
+    void oursIsRecognizedBetweenOthers() {
+        assertEquals(OURS, WrapperCommand.forPath(PATH));
         for (String old : new String[] { OURS, "D:\\old\\Toolscreen-Wrapper.EXE", "'C:\\a b\\toolscreen-wrapper.exe'",
                 "\"C:\\\\a b\\\\toolscreen-wrapper.exe\"", OURS + " " + OURS }) {
-            assertEquals(OURS, WrapperCommand.with(old, PATH, false), old);
-            assertEquals("a \"b  c\" d " + OURS, WrapperCommand.with("a \"b  c\" " + old + " d", PATH, false), old);
+            assertEquals("a \"b  c\" d", WrapperCommand.without("a \"b  c\" " + old + " d", false), old);
             assertEquals("a \"b  c\"", WrapperCommand.without("a \"b  c\"  " + old, false), old);
             assertTrue(WrapperCommand.contains(old, false), old);
         }
@@ -30,26 +28,18 @@ class WrapperCommandTest {
     @Test
     void atLauncherSplitsAtWhiteSpace() {
         String path = "C:/Users/me/toolscreen-wrapper.exe";
-        assertEquals(path, WrapperCommand.withInAtLauncher("", path));
-        assertEquals("a b " + path, WrapperCommand.withInAtLauncher("a  b", path));
-        assertEquals("a " + path + " %command% b", WrapperCommand.withInAtLauncher("a %command% b", path));
-        assertEquals("a " + path + " %command% b", WrapperCommand.withInAtLauncher("a D:/x/toolscreen-wrapper.exe %command% b", path));
-        assertEquals("a " + path, WrapperCommand.withInAtLauncher("a \"C:/x y/toolscreen-wrapper.exe\"", path));
+        assertEquals("", WrapperCommand.withoutInAtLauncher(path));
+        assertEquals("a %command% b", WrapperCommand.withoutInAtLauncher("a " + path + " %command% b"));
+        assertEquals("a", WrapperCommand.withoutInAtLauncher("a \"C:/x y/toolscreen-wrapper.exe\""));
         assertEquals("%command% -b", WrapperCommand.withoutInAtLauncher("C:/O'Neil/toolscreen-wrapper.exe %command% -b"));
         assertTrue(WrapperCommand.containsInAtLauncher("C:/O'Neil/toolscreen-wrapper.exe %command% -b"));
         assertEquals("D:/a.exe -k", WrapperCommand.withoutInAtLauncher("D:/a.exe \"C:/x y/toolscreen-wrapper.exe\" -k"));
         // An apostrophe is no quote there.
         for (String own : new String[] { "D:/Bob's/run.exe", "C:/Users/O'Brien/w.exe -x" }) {
-            String ours = "C:/Users/O'Brien/toolscreen-wrapper.exe";
-            String installed = WrapperCommand.withInAtLauncher(own, ours);
-            assertEquals(own + " " + ours, installed);
-            assertEquals(installed, WrapperCommand.withInAtLauncher(installed, ours));
-            assertEquals(own, WrapperCommand.withoutInAtLauncher(installed));
+            assertEquals(own, WrapperCommand.withoutInAtLauncher(own + " C:/Users/O'Brien/toolscreen-wrapper.exe"));
             assertFalse(WrapperCommand.containsInAtLauncher(own));
         }
         assertFalse(WrapperCommand.containsInAtLauncher("sh -c %command%"));
-        assertTrue(WrapperCommand.isScriptInAtLauncher("sh -c %\"command\"%"));
-        assertFalse(WrapperCommand.isScriptInAtLauncher("a %command% b"));
     }
 
     @Test

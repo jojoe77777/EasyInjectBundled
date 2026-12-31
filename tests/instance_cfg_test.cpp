@@ -26,17 +26,17 @@ static const std::string ENABLE = "OverrideCommands=true";
 static const std::string VERSION = "ConfigVersion=1.2";
 
 static Lines install(const Lines& lines, const Lines& launcher = {}) { return InstanceCfg::install(lines, launcher, PATH, BRAND); }
-static Lines uninstall(const Lines& lines, const Lines& launcher = {}) { return InstanceCfg::uninstall(lines, launcher, BRAND); }
+static Lines uninstall(const Lines& lines, const Lines& launcher = {}, const std::optional<std::string>& replaced = {}) {
+    return InstanceCfg::uninstall(lines, launcher, BRAND, replaced);
+}
 
 static void testCommands() {
     using namespace WrapperCommand;
     const std::string ours = "\"" + PATH + "\"";
-    check("no command", with("", PATH), ours);
-    check("ours is last", with(" gamescope -f -- ", PATH), "gamescope -f -- " + ours);
+    check("our command", forPath(PATH), ours);
     for (const std::string old : {ours, std::string("D:\\old\\Toolscreen-Wrapper.EXE"), std::string("'C:\\a b\\toolscreen-wrapper.exe'"),
                                   std::string("\"C:\\\\a b\\\\toolscreen-wrapper.exe\""), ours + " " + ours}) {
-        check("an older entry is replaced", with(old, PATH), ours);
-        check("an older entry between others", with("a \"b  c\" " + old + " d", PATH), "a \"b  c\" d " + ours);
+        check("an older entry between others", without("a \"b  c\" " + old + " d"), std::string("a \"b  c\" d"));
         check("ours is removed", without("a \"b  c\"  " + old), std::string("a \"b  c\""));
     }
     check("other files stay", without("C:/x/not-toolscreen-wrapper.exe toolscreen-wrapper.exe.bat"),
@@ -44,26 +44,14 @@ static void testCommands() {
     check("POSIX escapes", without("My\\ Tool/a.exe C:/My\\ Tool/toolscreen-wrapper.exe \"x\\\"y\"", true), std::string("My\\ Tool/a.exe \"x\\\"y\""));
 
     const std::string path = "C:/Users/me/toolscreen-wrapper.exe";
-    check("ATLauncher", withInAtLauncher("", path), path);
-    check("ATLauncher appends", withInAtLauncher("a  b", path), "a b " + path);
-    check("ATLauncher before %command%", withInAtLauncher("a %command% b", path), "a " + path + " %command% b");
-    check("ATLauncher again", withInAtLauncher("a D:/x/toolscreen-wrapper.exe %command% b", path), "a " + path + " %command% b");
-    check("ATLauncher with a quoted older entry", withInAtLauncher("a \"C:/x y/toolscreen-wrapper.exe\"", path), "a " + path);
+    check("ATLauncher", withoutInAtLauncher(path), std::string());
+    check("ATLauncher before %command%", withoutInAtLauncher("a " + path + " %command% b"), std::string("a %command% b"));
+    check("ATLauncher with a quoted older entry", withoutInAtLauncher("a \"C:/x y/toolscreen-wrapper.exe\""), std::string("a"));
     check("ATLauncher with an apostrophe", withoutInAtLauncher("C:/O'Neil/toolscreen-wrapper.exe %command% -b"), std::string("%command% -b"));
     for (const std::string own : {"D:/Bob's/run.exe", "D:/Bob's/run.exe -x 'a", "C:/O'Neil/w.exe %command%"}) {
-        const std::string mine = "C:/O'Neil/toolscreen-wrapper.exe", once = withInAtLauncher(own, mine);
-        check("ATLauncher twice with an apostrophe", withInAtLauncher(once, mine), once);
-        check("ATLauncher keeps the apostrophe", withoutInAtLauncher(once), own);
+        check("ATLauncher keeps the apostrophe", withoutInAtLauncher(own + " C:/O'Neil/toolscreen-wrapper.exe"), own);
     }
     check("ATLauncher with double quotes", withoutInAtLauncher("D:/a.exe \"C:/x y/toolscreen-wrapper.exe\" -k"), std::string("D:/a.exe -k"));
-    bool isRefused = false;
-    try {
-        withInAtLauncher("sh -c %\"command\"%", path);
-    } catch (const Unsupported& error) {
-        isRefused = error.problem == Unsupported::Problem::Script;
-    }
-    check("one argument for the whole command", isRefused, true);
-
     for (const char* old : {"\"$INST_DIR/Toolscreen.exe\" --prelaunch", "\"$INST_DIR/toolscreen.EXE\"", "$INST_JAVA -jar Toolscreen-1.5.0-double-click-me.jar",
                             "\"$INST_JAVA\" -jar \"../.minecraft/Toolscreen.jar\"", "\"C:\\a b\\Toolscreen.exe\" --prelaunch --run-prelaunch-chain-hex 65"})
         check(old, isOurPreLaunch(old, BRAND), true);
@@ -122,13 +110,22 @@ static void testUpgrade() {
 
 static void testOwnCommands() {
     const Lines own = {"[General]", VERSION, ENABLE, "PreLaunchCommand=\"echo \\\"hi\\\"\"", "WrapperCommand=\"gamescope -f --\"", "PostExitCommand=bye"};
-    const Lines installed = {"[General]", VERSION, ENABLE, "PreLaunchCommand=\"echo \\\"hi\\\"\"",
-                             "WrapperCommand=\"gamescope -f -- \\\"" + PATH + "\\\"\"", "PostExitCommand=bye"};
-    check("own commands stay", install(own), installed);
-    check("own commands stay after a reinstall", install(installed), installed);
-    check("own commands stay after the uninstall", uninstall(installed), own);
-    check("Qt without quotes", install({"[General]", VERSION, ENABLE, "WrapperCommand=gamescope"}),
-          {"[General]", VERSION, ENABLE, "WrapperCommand=\"gamescope \\\"" + PATH + "\\\"\""});
+    Lines installed = own, older = own;
+    installed[4] = QT;
+    older[4] = "WrapperCommand=\"gamescope -f -- \\\"" + PATH + "\\\"\"";
+    check("ours replaces the wrapper command", install(own), installed);
+    check("after a reinstall", install(installed), installed);
+    check("the other one comes back", uninstall(installed, {}, "gamescope -f --"), own);
+    check("an older version added ours", install(older), installed);
+    check("uninstall of the older version", uninstall(older), own);
+
+    using InstanceCfg::currentWrapper;
+    for (const auto& lines : {own, older}) check("what is replaced", currentWrapper(lines).own.value_or("-"), std::string("gamescope -f --"));
+    check("ours alone", currentWrapper(installed).isOurs && !currentWrapper(installed).own, true);
+    check("an empty line", currentWrapper({"[General]", ENABLE, "WrapperCommand="}).own.value_or("-"), std::string());
+    for (const Lines& lines : {Lines{"[General]", ENABLE}, Lines{"[General]", "WrapperCommand=off"}, Lines{"[General]", PLAIN}}) {
+        check("nothing that the launcher uses", !currentWrapper(lines).own && !currentWrapper(lines).isOurs, true);
+    }
 }
 
 static void testLauncherCommands() {
@@ -136,18 +133,23 @@ static void testLauncherCommands() {
     const Lines fresh = {"[General]", "name=x", "WrapperCommand=unused", "PostExitCommand=unused", "OverrideCommands=false"};
     const Lines installed = install(fresh, launcher);
     check("the commands of the launcher are copied", installed,
-          {"[General]", "PreLaunchCommand=a \u00c4", "name=x", "WrapperCommand=mangohud \\\"" + PATH + "\\\"", "PostExitCommand=", ENABLE});
+          {"[General]", "PreLaunchCommand=a \u00c4", "name=x", PLAIN, "PostExitCommand=", ENABLE});
     check("again", install(installed, launcher), installed);
     check("and removed", uninstall(installed, launcher), {"[General]", "name=x"});
     Lines changed = installed;
     changed[1] = "PreLaunchCommand=mine";
     check("changed commands stay", uninstall(changed, launcher),
-          {"[General]", "PreLaunchCommand=mine", "name=x", "WrapperCommand=mangohud", "PostExitCommand=", ENABLE});
+          {"[General]", "PreLaunchCommand=mine", "name=x", "PostExitCommand=", ENABLE});
     // Without a line for a command, the launcher uses its own one even if the instance overrides the commands.
     check("an old setup used the launcher's wrapper", install({OLD, ENABLE}, launcher),
-          {"[General]", "WrapperCommand=mangohud \\\"" + PATH + "\\\"", "PreLaunchCommand=a \u00c4", ENABLE});
+          {"[General]", PLAIN, "PreLaunchCommand=a \u00c4", ENABLE});
     check("an empty line hides it", install({"[General]", ENABLE, "WrapperCommand="}, launcher), {"[General]", ENABLE, PLAIN});
-    check("and still does after the uninstall", uninstall({"[General]", ENABLE, PLAIN}, launcher), {"[General]", ENABLE, "WrapperCommand="});
+    check("and still does after the uninstall", uninstall({"[General]", ENABLE, PLAIN}, launcher, ""), {"[General]", ENABLE, "WrapperCommand="});
+    check("ours in the settings of the launcher does not start", uninstall(install({"[General]"}, {QT, VERSION}), {QT, VERSION}), {"[General]", "WrapperCommand=", ENABLE});
+    Lines older = installed;
+    older[3] = "WrapperCommand=mangohud \\\"" + PATH + "\\\"";
+    check("an older version added ours to the launcher's", uninstall(older, launcher), {"[General]", "name=x"});
+    check("also after an update", uninstall(install(older, launcher), launcher, InstanceCfg::currentWrapper(older).own), {"[General]", "name=x"});
     check("our old command for all instances", install({"[General]"}, {OLD}), {"[General]", PLAIN, "PreLaunchCommand=", ENABLE});
 }
 

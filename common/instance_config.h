@@ -97,8 +97,14 @@ static std::string installedJson(const fs::path& jsonFile, const fs::path& wrapp
 // Without a folder for the wrapper, these two remove our commands.
 static InstallResult changeCfg(const fs::path& cfgFile, const fs::path& wrapperDir) {
     try {
-        ConfigFile::writeLines(cfgFile, !wrapperDir.empty() ? installedCfg(cfgFile, wrapperDir)
-            : InstanceCfg::uninstall(readInstanceCfg(cfgFile), readLauncherCfg(cfgFile.parent_path()), installerName()));
+        const auto folder = cfgFile.parent_path();
+        if (!wrapperDir.empty()) {
+            const auto installed = installedCfg(cfgFile, wrapperDir);
+            ReplacedCommand::save(folder, InstanceCfg::currentWrapper(readInstanceCfg(cfgFile)));
+            ConfigFile::writeLines(cfgFile, installed);
+        } else {
+            ConfigFile::writeLines(cfgFile, InstanceCfg::uninstall(readInstanceCfg(cfgFile), readLauncherCfg(folder), installerName(), ReplacedCommand::read(folder)));
+        }
         return {true};
     } catch (const std::exception& e) {
         return {false, InstallerTexts::failureOf(e)};
@@ -113,7 +119,10 @@ static InstallResult changeJson(const fs::path& jsonFile, const fs::path& wrappe
         const auto root = readJson(jsonFile), general = readLauncherJson(jsonFile.parent_path());
         if (!wrapperDir.empty()) {
             const auto installed = installedJson(jsonFile, wrapperDir);
+            const auto current = InstanceJson::currentWrapper(root, general);
             if (InstanceJson::needsCopy(root, general, fs::exists(copy))) ConfigFile::write(copy, readTextFile(jsonFile));
+            else if (!current.isOurs && InstanceJson::isEnabled(InstanceJson::launcherOf(root), general)) DeleteFileW(copy.c_str()); // The player has changed the commands since.
+            ReplacedCommand::save(jsonFile.parent_path(), current);
             ConfigFile::write(jsonFile, installed);
             return {true};
         }
@@ -121,8 +130,9 @@ static InstallResult changeJson(const fs::path& jsonFile, const fs::path& wrappe
         try {
             before = readJson(copy);
         } catch (const std::exception&) {}
-        ConfigFile::write(jsonFile, InstanceJson::uninstall(root, general, installerName(), before));
+        ConfigFile::write(jsonFile, InstanceJson::uninstall(root, general, installerName(), before, ReplacedCommand::read(jsonFile.parent_path())));
         DeleteFileW(copy.c_str());
+        ReplacedCommand::discard(jsonFile.parent_path());
         return {true};
     } catch (const std::exception& e) {
         return {false, InstallerTexts::failureOf(e)};
@@ -201,6 +211,7 @@ static InstallResult changeCfgWithLaunchersClosed(const fs::path& cfgFile, const
     // One that was opened in the meantime can have the old settings.
     if (result.success)
         if (const auto problem = findOpenLauncher()) return {false, *problem};
+    if (result.success && wrapperDir.empty()) ReplacedCommand::discard(cfgFile.parent_path());
     return result;
 }
 

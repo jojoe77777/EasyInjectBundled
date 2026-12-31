@@ -557,9 +557,9 @@ static void testInstall(HDESK desktop, const std::wstring &desktopName, const fs
     require(install(instance / L".minecraft", one, {L"Done"}) == 0, "install in Prism");
     const auto installed = contents(cfg);
     const auto value = [&](const char *name) { return InstanceCfg::value(InstanceConfig::readLines(cfg), name).value_or("-"); };
-    require(value("WrapperCommand") == "general \"" + path + "\"" && value("PreLaunchCommand") == "-" && value("OverrideCommands") == "true",
-            "only a wrapper command, after the one from the launcher");
-    require(installed.find("WrapperCommand=\"general \\\"") != std::string::npos && installed.find("\\x914d\\x7f6e ") != std::string::npos,
+    require(value("WrapperCommand") == "\"" + path + "\"" && value("PreLaunchCommand") == "-" && value("OverrideCommands") == "true",
+            "only our wrapper command, in place of the one from the launcher");
+    require(installed.find("WrapperCommand=\"\\\"") != std::string::npos && installed.find("\\x914d\\x7f6e ") != std::string::npos,
             "in the form that Qt reads");
     requireWrapperFolder(wrapper, "1.0", one);
     require(fs::exists(instance / L"prelaunch.txt") && !fs::exists(instance / L"Toolscreen.exe") &&
@@ -575,7 +575,7 @@ static void testInstall(HDESK desktop, const std::wstring &desktopName, const fs
     ConfigFile::write(dlls / L"Toolscreen.dll", "old DLL");
     ConfigFile::write(wrapper / L"Toolscreen.jar", "the JAR installed last");
     require(install(instance, two, {L"Done"}) == 0, "upgrade in Prism");
-    require(value("WrapperCommand") == "general \"" + path + "\"" && value("PreLaunchCommand") == "-", "the old pre-launch command is gone");
+    require(value("WrapperCommand") == "\"" + path + "\"" && value("PreLaunchCommand") == "-", "the old pre-launch command is gone");
     require(contents(instance / L"Toolscreen.exe") == contents(two), "an EXE from an older setup is replaced");
     require(contents(dlls / L"Toolscreen.dll") == "old DLL", "the DLLs of older setups stay");
     requireWrapperFolder(wrapper, "2.0", two);
@@ -611,13 +611,14 @@ static void testInstall(HDESK desktop, const std::wstring &desktopName, const fs
     } else {
         require(install(at, two, {L"Done"}) == 0 && fs::exists(at / L"prelaunch.txt"), "install into an ATLauncher instance named Minecraft");
         const auto launcher = InstanceConfig::readJson(json)["launcher"];
-        require(launcher["wrapperCommand"] == "a " + shortPath + " %command%" && launcher["enableCommands"] == true && !launcher.contains("preLaunchCommand") &&
+        require(launcher["wrapperCommand"] == shortPath && launcher["enableCommands"] == true && !launcher.contains("preLaunchCommand") &&
                     shortPath.find(' ') == std::string::npos, "the wrapper command in ATLauncher");
         require(install(at, two, {L"Uninstall", L"Uninstall", L"Done"}) == 0 && InstanceConfig::readJson(json)["launcher"].empty(), "uninstall in ATLauncher");
         const std::string script = R"({"launcher":{"enableCommands":true,"wrapperCommand":"sh -c %\"command\"%"}})";
         ConfigFile::write(json, script);
-        require(runInstaller(desktop, desktopName, at, {L"Close"}, one) == 1 && contents(json) == script &&
-                    windowTexts[0].find(L"%\"command\"%") != std::wstring::npos, "a command that cannot be combined");
+        require(install(at, two, {L"Done"}) == 0 && InstanceConfig::readJson(json)["launcher"]["wrapperCommand"] == shortPath, "a script is replaced");
+        require(install(at, two, {L"Uninstall", L"Uninstall", L"Done"}) == 0 && InstanceConfig::readJson(json) == InstanceJson::Json::parse(script) &&
+                    !ReplacedCommand::read(at), "and comes back");
     }
 
     // Modrinth App, both kinds of database.
@@ -715,22 +716,24 @@ static void testUnknownLaunchers(const fs::path &root) {
     const auto uninstall = [&] {
         calls = 0;
         ConfigFile::write(cfg, "[General]\r\nWrapperCommand=C:/toolscreen-wrapper.exe\r\nOverrideCommands=true\r\n");
+        ReplacedCommand::save(cfg.parent_path(), {"mine"});
         return InstanceConfig::changeCfgWithLaunchersClosed(cfg, {});
     };
     const auto names = InstanceConfig::launcherImageNames;
     InstanceConfig::launcherImageNames = {L"no launcher.exe"}; // Closes nothing on the PC that runs this test.
-    const bool worked = uninstall().success;
+    const bool worked = uninstall().success && !ReplacedCommand::read(cfg.parent_path()) && contents(cfg).find("WrapperCommand=mine\r\n") != std::string::npos;
     InstanceConfig::findProcesses = [](const std::vector<std::wstring> &, bool *listed) {
         if (listed) *listed = false;
         return std::vector<ProcessUtils::ProcessInfo>{};
     };
     const bool withoutList = uninstall().success;
-    const bool changed = contents(cfg) == "[General]\r\n";
+    const bool changed = contents(cfg).find("toolscreen-wrapper.exe") == std::string::npos;
     InstanceConfig::findProcesses = [](const std::vector<std::wstring> &, bool *listed) {
         if (listed) *listed = true;
         return ++calls < 3 ? std::vector<ProcessUtils::ProcessInfo>{} : std::vector<ProcessUtils::ProcessInfo>{{1, L"prismlauncher.exe"}};
     };
     const auto opened = uninstall();
+    require(ReplacedCommand::read(cfg.parent_path()) == "mine", "the replaced command stays while a launcher can write ours back");
     InstanceConfig::findProcesses = original;
     InstanceConfig::launcherImageNames = names;
     require(worked && !withoutList && !changed, "nothing is changed without a list of the open programs");
@@ -748,7 +751,9 @@ static void testSettingsFiles(const fs::path &root) {
     ConfigFile::write(cfg, imported);
     require(InstanceConfig::changeCfg(cfg, wrapper).success, "install in MultiMC");
     const std::string command = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\\\"C:/My Tools/w.exe\\\" -x";
-    require(contents(cfg) == command + " \\\"" + path + "\\\"\r\n", "in the form of MultiMC");
+    const std::string ours = "[General]\r\nOverrideCommands=true\r\nWrapperCommand=\\\"" + path + "\\\"\r\n";
+    require(contents(cfg) == ours && ReplacedCommand::read(instance) == "\"C:/My Tools/w.exe\" -x", "in the form of MultiMC");
+    require(InstanceConfig::changeCfg(cfg, wrapper).success && contents(cfg) == ours, "again in MultiMC");
     require(InstanceConfig::usesWrapper(instance), "the wrapper in MultiMC");
     require(InstanceConfig::changeCfg(cfg, {}).success && contents(cfg) == command + "\r\n", "uninstall in MultiMC");
     ConfigFile::write(folder / L"prismlauncher.cfg", "[General]\r\nConfigVersion=1.2\r\nWrapperCommand=\"C:/toolscreen-wrapper.exe\"\r\n");
@@ -776,6 +781,27 @@ static void testSettingsFiles(const fs::path &root) {
     ConfigFile::write(json, R"({"launcher":{"enableCommands":true,"wrapperCommand":"mine"}})");
     require(change(L"C:\\w") && !fs::exists(copy) && change({}) && InstanceConfig::readJson(json)["launcher"].dump() == R"({"enableCommands":true,"wrapperCommand":"mine"})",
             "no file from before for active commands");
+
+    // The player turns the commands off after an installation, and installs again.
+    const auto launcherOf = [&] { return InstanceConfig::readJson(json)["launcher"]; };
+    ConfigFile::write(json, R"({"launcher":{"enableCommands":true,"wrapperCommand":"mine","postExitCommand":"x"}})");
+    require(change(L"C:\\w"), "install with a wrapper command");
+    auto off = InstanceConfig::readJson(json);
+    off["launcher"]["enableCommands"] = false;
+    ConfigFile::write(json, off.dump());
+    require(change(L"C:\\w") && launcherOf()["wrapperCommand"] == "C:/w/toolscreen-wrapper.exe" && !launcherOf().contains("postExitCommand"), "the other commands stay off");
+    require(change({}) && nlohmann::json::parse(launcherOf().dump()) == nlohmann::json::parse(R"({"enableCommands":false,"wrapperCommand":"mine","postExitCommand":"x"})"),
+            "the wrapper command comes back, turned off");
+    // The other way round: what the player has now counts, and not the copy from before.
+    ConfigFile::write(json, R"({"launcher":{"enableCommands":false,"wrapperCommand":"old"}})");
+    require(change(L"C:\\w") && fs::exists(copy), "install with commands that are turned off");
+    ConfigFile::write(json, R"({"launcher":{"enableCommands":true,"wrapperCommand":"new"}})");
+    require(change(L"C:\\w") && change({}) && launcherOf().dump() == R"({"enableCommands":true,"wrapperCommand":"new"})", "the newer command comes back");
+    ConfigFile::write(json, R"({"launcher":{"enableCommands":false}})");
+    require(change(L"C:\\w") && fs::exists(copy), "install again with commands that are turned off");
+    ConfigFile::write(root / L"atl" / L"configs" / L"ATLauncher.json", R"({"enableCommands":true,"wrapperCommand":"g"})");
+    ConfigFile::write(json, R"({"launcher":{}})");
+    require(change(L"C:\\w") && change({}) && launcherOf().empty(), "the commands of the launcher stay on");
     ConfigFile::write(json, R"({"launcher":{}})");
     ConfigFile::write(copy, "not JSON");
     require(change({}) && !fs::exists(copy), "a file from before that cannot be read goes away too");

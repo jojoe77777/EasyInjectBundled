@@ -14,8 +14,8 @@ import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
- * Puts the wrapper command into the settings of an instance and takes it out again. Commands of the player stay. The
- * pre-launch command of older versions goes away.
+ * Puts the wrapper command into the settings of an instance in place of the one of the player, and takes it out again. Other
+ * commands of the player stay. The pre-launch command of older versions goes away.
  */
 abstract class WrapperSetup {
     static final class Result {
@@ -183,6 +183,7 @@ abstract class WrapperSetup {
                 List<String> lines = withFormatOfLauncher(old, instanceDir);
                 String path = path(lines, wrapperFolder);
                 if (path == null) return Result.failed(Failure.dollarInPath(wrapperFolder));
+                InstanceCfg.currentWrapper(lines).save(instanceDir);
                 write(old, InstanceCfg.install(lines, readLauncherCfg(instanceDir), path, brand));
                 return Result.SUCCESS;
             } catch (IOException | RuntimeException e) {
@@ -196,7 +197,9 @@ abstract class WrapperSetup {
                 Result closed = closeLaunchers.get();
                 if (!closed.success) return closed;
                 List<String> old = readLines(file);
-                write(old, InstanceCfg.uninstall(withFormatOfLauncher(old, instanceDir), readLauncherCfg(instanceDir), brand));
+                write(old, InstanceCfg.uninstall(withFormatOfLauncher(old, instanceDir), readLauncherCfg(instanceDir), brand,
+                    ReplacedCommand.read(instanceDir)));
+                ReplacedCommand.remove(instanceDir);
                 return Result.SUCCESS;
             } catch (IOException | RuntimeException e) {
                 return Result.failed(Failure.of(e, file));
@@ -235,8 +238,8 @@ abstract class WrapperSetup {
         @Override
         Failure findProblem(File wrapperFolder) {
             try {
-                boolean script = WrapperCommand.isScriptInAtLauncher(InstanceJson.activeWrapper(readJson(file), readLauncherJson(instanceDir)));
-                return script ? Failure.wrapperScript() : path(wrapperFolder) == null ? Failure.spaceInPath(wrapperFolder) : null;
+                readJson(file);
+                return path(wrapperFolder) == null ? Failure.spaceInPath(wrapperFolder) : null;
             } catch (IOException | RuntimeException e) {
                 return Failure.of(e, file);
             }
@@ -267,10 +270,18 @@ abstract class WrapperSetup {
                 JsonObject root = readJson(file);
                 JsonObject launcher = readLauncherJson(instanceDir);
                 if (wrapperFolder != null) {
-                    if (InstanceJson.needsCopy(root, launcher, copy.isFile())) ConfigFile.write(copy.toPath(), Files.readAllBytes(file.toPath()));
+                    ReplacedCommand current = InstanceJson.currentWrapper(root, launcher);
+                    if (InstanceJson.needsCopy(root, launcher, copy.isFile())) {
+                        ConfigFile.write(copy.toPath(), Files.readAllBytes(file.toPath()));
+                    } else if (!current.isOurs() && InstanceJson.hasActiveCommands(root, launcher)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        copy.delete(); // The player has changed the commands since.
+                    }
+                    current.save(instanceDir);
                     ConfigFile.write(file.toPath(), InstanceJson.install(root, launcher, path(wrapperFolder), brand));
                 } else {
-                    ConfigFile.write(file.toPath(), InstanceJson.uninstall(root, launcher, readCopy(), brand));
+                    ConfigFile.write(file.toPath(), InstanceJson.uninstall(root, launcher, readCopy(), brand, ReplacedCommand.read(instanceDir)));
+                    ReplacedCommand.remove(instanceDir);
                     //noinspection ResultOfMethodCallIgnored
                     copy.delete();
                 }

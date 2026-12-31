@@ -33,7 +33,11 @@ class InstanceCfgTest {
     }
 
     private static List<String> uninstall(List<String> lines, List<String> launcher) {
-        return InstanceCfg.uninstall(lines, launcher, "Toolscreen");
+        return uninstall(lines, launcher, null);
+    }
+
+    private static List<String> uninstall(List<String> lines, List<String> launcher, String replaced) {
+        return InstanceCfg.uninstall(lines, launcher, "Toolscreen", replaced);
     }
 
     @Test
@@ -91,16 +95,28 @@ class InstanceCfgTest {
     }
 
     @Test
-    void thePlayersOwnCommandsStay() {
+    void oursReplacesOnlyTheWrapperCommand() {
         List<String> own = lines("[General]", VERSION, ENABLE, "PreLaunchCommand=\"echo \\\"hi\\\"\"", "WrapperCommand=\"gamescope -f --\"",
             "PostExitCommand=bye");
         List<String> installed = new ArrayList<String>(own);
-        installed.set(4, "WrapperCommand=\"gamescope -f -- \\\"" + PATH + "\\\"\"");
+        installed.set(4, QT);
         assertEquals(installed, install(own, NONE));
         assertEquals(installed, install(installed, NONE));
-        assertEquals(own, uninstall(installed, NONE));
-        assertEquals(lines("[General]", VERSION, ENABLE, "WrapperCommand=\"gamescope \\\"" + PATH + "\\\"\""),
-            install("[General]", VERSION, ENABLE, "WrapperCommand=gamescope"));
+        assertEquals(own, uninstall(installed, NONE, "gamescope -f --"));
+        // Older versions added ours to the command of the player.
+        List<String> older = new ArrayList<String>(own);
+        older.set(4, "WrapperCommand=\"gamescope -f -- \\\"" + PATH + "\\\"\"");
+        assertEquals(installed, install(older, NONE));
+        assertEquals(own, uninstall(older, NONE));
+
+        assertEquals("gamescope -f --", InstanceCfg.currentWrapper(own).own());
+        assertEquals("gamescope -f --", InstanceCfg.currentWrapper(older).own());
+        assertTrue(InstanceCfg.currentWrapper(installed).isOurs());
+        assertEquals("", InstanceCfg.currentWrapper(lines("[General]", ENABLE, "WrapperCommand=")).own());
+        for (List<String> unused : Arrays.asList(lines(ENABLE), lines("WrapperCommand=off"), lines(PLAIN))) {
+            assertNull(InstanceCfg.currentWrapper(unused).own());
+            assertFalse(InstanceCfg.currentWrapper(unused).isOurs());
+        }
     }
 
     @Test
@@ -108,20 +124,23 @@ class InstanceCfgTest {
         List<String> launcher = lines("[General]", VERSION, "WrapperCommand=mangohud", "PreLaunchCommand=\"a \\xc4\"", "PostExitCommand=");
         List<String> installed = install(lines("[General]", "name=x", "WrapperCommand=unused", "PostExitCommand=unused",
             "OverrideCommands=false"), launcher);
-        assertEquals(lines("[General]", "PreLaunchCommand=a \u00c4", "name=x", "WrapperCommand=mangohud \\\"" + PATH + "\\\"",
+        assertEquals(lines("[General]", "PreLaunchCommand=a \u00c4", "name=x", PLAIN,
             "PostExitCommand=", ENABLE), installed);
         assertEquals(installed, install(installed, launcher));
         assertEquals(lines("[General]", "name=x"), uninstall(installed, launcher));
         List<String> changed = new ArrayList<String>(installed);
         changed.set(1, "PreLaunchCommand=mine");
-        assertEquals(lines("[General]", "PreLaunchCommand=mine", "name=x", "WrapperCommand=mangohud", "PostExitCommand=", ENABLE),
+        assertEquals(lines("[General]", "PreLaunchCommand=mine", "name=x", "PostExitCommand=", ENABLE),
             uninstall(changed, launcher));
 
         // Without a line for a command, the launcher uses its own one even if the instance overrides the commands.
-        assertEquals(lines("[General]", "WrapperCommand=mangohud \\\"" + PATH + "\\\"", "PreLaunchCommand=a \u00c4", ENABLE),
+        assertEquals(lines("[General]", PLAIN, "PreLaunchCommand=a \u00c4", ENABLE),
             install(lines(OLD, ENABLE), launcher));
         assertEquals(lines("[General]", ENABLE, PLAIN), install(lines("[General]", ENABLE, "WrapperCommand="), launcher));
-        assertEquals(lines("[General]", ENABLE, "WrapperCommand="), uninstall(lines("[General]", ENABLE, PLAIN), launcher));
+        assertEquals(lines("[General]", ENABLE, "WrapperCommand="), uninstall(lines("[General]", ENABLE, PLAIN), launcher, ""));
+        // Ours in the settings of the launcher does not start.
+        List<String> ours = lines(QT, VERSION);
+        assertEquals(lines("[General]", "WrapperCommand=", ENABLE), uninstall(install(lines("[General]"), ours), ours));
         assertEquals(lines("[General]", PLAIN, "PreLaunchCommand=", ENABLE), install(lines("[General]"), lines(OLD)));
     }
 

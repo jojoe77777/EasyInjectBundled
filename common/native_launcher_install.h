@@ -44,14 +44,16 @@ static bool checkInstance(const fs::path &instanceDir) {
     InstallerWindow::show(InstallerTexts::setup(brand()));
     return false;
 }
-static InstanceConfig::InstallResult changeModrinth(const Modrinth::Profile &profile, const fs::path &wrapperDir) {
+static InstanceConfig::InstallResult changeModrinth(const Modrinth::Profile &profile, const fs::path &instanceDir, const fs::path &wrapperDir) {
     try {
         std::optional<std::string> path;
         if (!wrapperDir.empty()) {
             Modrinth::checkSandbox(profile);
             path = WrapperInstall::commandPath(wrapperDir, WrapperInstall::Limit::Dollar);
         }
-        Modrinth::update(profile, path, InstanceConfig::installerName());
+        Modrinth::update(profile, instanceDir, path, InstanceConfig::installerName());
+        if (!path)
+            ReplacedCommand::discard(instanceDir);
         return {true};
     } catch (const std::exception &e) {
         return {false, modrinthFailure(e)};
@@ -100,7 +102,7 @@ static int installCommand(const fs::path &instanceDir, const fs::path &wrapperDi
         return show({false, modrinthFailure(e)}, {});
     }
     if (profile)
-        return show(changeModrinth(*profile, wrapperDir), {}, [profile] { return changeModrinth(*profile, {}); });
+        return show(changeModrinth(*profile, instanceDir, wrapperDir), {}, [profile, instanceDir] { return changeModrinth(*profile, instanceDir, {}); });
     if (fs::exists(cfgFile)) {
         const int exitCode = show(InstanceConfig::changeCfgWithLaunchersClosed(cfgFile, wrapperDir), cfgFile);
         InstanceConfig::restartLaunchers();
